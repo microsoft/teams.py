@@ -182,12 +182,12 @@ class TestActivityContextSendTargeted:
     """Tests for ActivityContext.send() with targeted message recipient inference."""
 
     def _create_activity_context(
-        self, from_account: Account, *, is_incoming_targeted: bool = False
+        self, from_account: Account, *, is_incoming_targeted: bool = False, inbound_id: str = "1793257586003"
     ) -> tuple[ActivityContext[Any], MagicMock]:
         """Create an ActivityContext for testing with a mock activity sender."""
         recipient = Account(id="bot-id", name="Test Bot", is_targeted=True if is_incoming_targeted else None)
         activity = MessageActivity(
-            id="1793257586003",
+            id=inbound_id,
             text="Incoming message",
             from_=from_account,
             recipient=recipient,
@@ -263,10 +263,13 @@ class TestActivityContextSendTargeted:
         assert template.conversation is None
 
     @pytest.mark.asyncio
-    async def test_reply_does_not_change_the_message_passed_in(self) -> None:
-        """reply() leaves the caller's entities list and recipient as they were."""
+    @pytest.mark.parametrize("inbound_id", ["1793257586003", "f:not-a-message-id"])
+    async def test_reply_does_not_change_the_message_passed_in(self, inbound_id: str) -> None:
+        """reply() leaves the caller's message as it was, with and without an automatic quote."""
         incoming_sender = Account(id="user-123", name="Test User")
-        ctx, _ = self._create_activity_context(from_account=incoming_sender, is_incoming_targeted=True)
+        ctx, _ = self._create_activity_context(
+            from_account=incoming_sender, is_incoming_targeted=True, inbound_id=inbound_id
+        )
         template = MessageActivityInput(text="noted")
         template.entities = []
 
@@ -274,6 +277,8 @@ class TestActivityContextSendTargeted:
 
         assert template.recipient is None
         assert template.entities == []
+        assert template.from_ is None
+        assert template.conversation is None
 
     @pytest.mark.asyncio
     async def test_explicit_public_send_opts_out_from_targeted_inbound_message(self) -> None:
