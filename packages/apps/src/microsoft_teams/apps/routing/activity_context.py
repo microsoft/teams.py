@@ -699,8 +699,7 @@ class ActivityContext(Generic[T]):
         Never true for a targeted inbound message: the service rejects a reply chain rooted on a targeted message
         (`400 Replies are not allowed for Targeted Messages`).
         """
-        recipient = self.activity.recipient
-        if recipient is not None and recipient.is_targeted is True:
+        if self.activity.recipient.is_targeted is True:
             return False
 
         channel_data = self.activity.channel_data
