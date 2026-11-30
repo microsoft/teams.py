@@ -41,7 +41,7 @@ from microsoft_teams.api import (
 from microsoft_teams.api.activities.typing import TypingActivityInput
 from microsoft_teams.api.auth.cloud_environment import PUBLIC
 from microsoft_teams.api.clients.conversation import ConversationClient
-from microsoft_teams.api.models.entity import QuotedReplyData, QuotedReplyEntity
+from microsoft_teams.api.models.entity import ClientInfoEntity, QuotedReplyData, QuotedReplyEntity
 from microsoft_teams.apps import (
     ActivityEvent,
     App,
@@ -512,6 +512,35 @@ class TestActivityContextSendDoesNotChangeCallerMessage:
         await ctx.reply(template)
 
         self._assert_unchanged(template, "noted")
+
+    @pytest.mark.asyncio
+    async def test_targeted_send_does_not_share_caller_entities(self) -> None:
+        """A caller's existing entities list keeps only its own entity and is not the list that was sent."""
+        caller_entity = ClientInfoEntity(locale="en-US")
+        template = MessageActivityInput(text="noted", entities=[caller_entity])
+        ctx, _ = self._targeted_turn(Account(id="user-1", name="First User"), "1793257586001")
+
+        await ctx.send(template)
+
+        sent = ctx.api.conversations.activities.return_value.create_targeted.call_args.args[0]
+        assert template.entities == [caller_entity]
+        assert sent.entities is not None
+        assert sent.entities is not template.entities
+        assert caller_entity in sent.entities
+        assert any(isinstance(entity, TargetedMessageInfoEntity) for entity in sent.entities)
+
+    @pytest.mark.asyncio
+    async def test_non_targeted_send_does_not_share_caller_entities(self) -> None:
+        """Without targeting, the sent activity still gets its own entities list."""
+        caller_entity = ClientInfoEntity(locale="en-US")
+        template = MessageActivityInput(text="noted", entities=[caller_entity])
+        ctx, mock_sender = _create_activity_context()
+
+        await ctx.send(template)
+
+        sent = mock_sender.send.call_args[0][0]
+        assert sent.entities == [caller_entity]
+        assert sent.entities is not template.entities
 
 
 class TestActivityContextSend:
