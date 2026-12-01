@@ -436,6 +436,27 @@ class TestTokenManager:
         mock_msal_class.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_app_token_provider_other_scopes_with_managed_identity_need_no_tenant(self):
+        """Managed identity tokens are tenant-agnostic, so a custom scope works without a tenant."""
+        credentials = ManagedIdentityCredentials(client_id="test-managed-identity-client-id")
+        mock_msal_client = create_autospec(ManagedIdentityClient, instance=True)
+        mock_msal_client.acquire_token_for_client.return_value = {"access_token": VALID_TEST_TOKEN}
+        manager = TokenManager(credentials=credentials)
+
+        with patch.object(manager, "_get_managed_identity_client", return_value=mock_msal_client):
+            token = await AppTokenProvider(manager, PUBLIC).get_app_token("api://custom-resource/.default")
+
+        assert str(token) == VALID_TEST_TOKEN
+        mock_msal_client.acquire_token_for_client.assert_called_once_with(resource="api://custom-resource")
+
+    @pytest.mark.asyncio
+    async def test_app_token_provider_other_scopes_without_credentials_return_none(self):
+        """Without credentials, a custom scope returns None like the Bot Framework and Graph scopes."""
+        provider = AppTokenProvider(TokenManager(credentials=None), PUBLIC)
+
+        assert await provider.get_app_token("api://custom-resource/.default") is None
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "credentials_tenant,tenant_id,expected_tenant",
         [
