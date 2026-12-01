@@ -19,13 +19,20 @@ from .request_types import QueryParamTypes, RequestContent, RequestData, Request
 logger = logging.getLogger(__name__)
 
 
+def _set_header(headers: Dict[str, str], key: str, value: str) -> None:
+    """Set a header, replacing any existing header with the same name in a different case."""
+    for existing in [k for k in headers if k.lower() == key.lower()]:
+        del headers[existing]
+    headers[key] = value
+
+
 def _merge_headers(base: Dict[str, str], overrides: Dict[str, str]) -> Dict[str, str]:
     """
     Merge two header dicts, concatenating User-Agent values when both sides define it.
 
-    For User-Agent headers (case-insensitive key match), the values are merged by
-    concatenating with a space, skipping tokens that are already present. All other
-    headers from overrides take precedence over base headers.
+    Header names are matched case-insensitively. For User-Agent headers the values are
+    merged by concatenating with a space, skipping tokens that are already present. All
+    other headers from overrides replace base headers with the same name, whatever the case.
 
     Args:
         base: The base headers dict.
@@ -45,7 +52,7 @@ def _merge_headers(base: Dict[str, str], overrides: Dict[str, str]) -> Dict[str,
             else:
                 result["User-Agent"] = value
         else:
-            result[key] = value
+            _set_header(result, key, value)
     return result
 
 
@@ -195,7 +202,9 @@ class Client:
         Returns:
             Final headers dict for the request.
         """
-        req_headers = {**self._options.headers, **(headers or {})}
+        req_headers = dict(self._options.headers)
+        for key, value in (headers or {}).items():
+            _set_header(req_headers, key, value)
         if any(key.lower() == "authorization" for key in req_headers):
             return req_headers
         resolved_token = await self._resolve_token(token)
