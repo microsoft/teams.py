@@ -773,3 +773,56 @@ class TestTokenManager:
                     manager._get_managed_identity_client(mock_credentials)
 
                     mock_user_mi.assert_called_once_with(client_id="mi-client")
+
+
+class TestAppTokenProviderTenantFallback:
+    """AppTokenProvider.get_app_token picks its fallback tenant by scope, like the internal token paths."""
+
+    @staticmethod
+    async def _authority_for(scope: str | None, credentials_tenant_id: str | None = None) -> str:
+        credentials = ClientCredentials(
+            client_id="test-client-id",
+            client_secret="test-client-secret",
+            tenant_id=credentials_tenant_id,
+        )
+        mock_msal_app = MagicMock()
+        mock_msal_app.acquire_token_for_client = MagicMock(return_value={"access_token": VALID_TEST_TOKEN})
+
+        with patch(
+            "microsoft_teams.apps.token_manager.ConfidentialClientApplication", return_value=mock_msal_app
+        ) as mock_msal_class:
+            provider = AppTokenProvider(TokenManager(credentials=credentials))
+            await provider.get_app_token(scope)
+
+        return mock_msal_class.call_args.kwargs["authority"]
+
+    @pytest.mark.asyncio
+    async def test_multi_tenant_graph_scope_uses_common(self) -> None:
+        authority = await self._authority_for(PUBLIC.graph_scope)
+
+        assert authority == "https://login.microsoftonline.com/common"
+
+    @pytest.mark.asyncio
+    async def test_multi_tenant_graph_scope_matches_get_graph_token(self) -> None:
+        mock_msal_app = MagicMock()
+        mock_msal_app.acquire_token_for_client = MagicMock(return_value={"access_token": VALID_TEST_TOKEN})
+        credentials = ClientCredentials(client_id="test-client-id", client_secret="test-client-secret")
+
+        with patch(
+            "microsoft_teams.apps.token_manager.ConfidentialClientApplication", return_value=mock_msal_app
+        ) as mock_msal_class:
+            await TokenManager(credentials=credentials).get_graph_token()
+
+        assert mock_msal_class.call_args.kwargs["authority"] == await self._authority_for(PUBLIC.graph_scope)
+
+    @pytest.mark.asyncio
+    async def test_multi_tenant_bot_scope_uses_cloud_login_tenant(self) -> None:
+        authority = await self._authority_for(None)
+
+        assert authority == f"https://login.microsoftonline.com/{PUBLIC.login_tenant}"
+
+    @pytest.mark.asyncio
+    async def test_credentials_tenant_wins_over_the_scope_fallback(self) -> None:
+        authority = await self._authority_for(PUBLIC.graph_scope, credentials_tenant_id="configured-tenant")
+
+        assert authority == "https://login.microsoftonline.com/configured-tenant"
