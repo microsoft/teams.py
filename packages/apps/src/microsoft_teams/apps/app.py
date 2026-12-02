@@ -45,6 +45,7 @@ from .app_plugins import PluginProcessor
 from .app_process import ActivityProcessor
 from .auth import TokenValidator
 from .auth.remote_function_jwt_middleware import validate_remote_function_request
+from .client_certificate import ClientCertificateCredentials
 from .container import Container
 from .contexts.function_context import FunctionContext
 from .events import (
@@ -65,7 +66,7 @@ from .routing import ActivityHandlerMixin, ActivityRouter
 from .routing.activity_context import ActivityContext
 from .socket_mode import SocketModeAdapter, SocketModeOptions
 from .state import create_state_loader
-from .token_manager import DEFAULT_TENANT_FOR_GRAPH_TOKEN, TokenManager
+from .token_manager import DEFAULT_TENANT_FOR_GRAPH_TOKEN, SharePointCredentials, TokenManager
 from .token_provider import AppTokenProvider
 from .utils import create_graph_client, derive_graph_base_url
 
@@ -85,6 +86,28 @@ _TWO_ARGUMENT_REPLY_DEPRECATION = (
     "Use `send(conversation_id, activity)` for a top-level message, "
     "or `reply(conversation_id, message_id, activity)` to reply in a reply chain (thread)."
 )
+
+
+def _managed_identity_credentials(
+    client_id: str, tenant_id: Optional[str], managed_identity_client_id: Optional[str]
+) -> Union[ManagedIdentityCredentials, FederatedIdentityCredentials]:
+    if managed_identity_client_id == "system":
+        return FederatedIdentityCredentials(
+            client_id=client_id,
+            managed_identity_type="system",
+            managed_identity_client_id=None,
+            tenant_id=tenant_id,
+        )
+
+    if managed_identity_client_id and managed_identity_client_id != client_id:
+        return FederatedIdentityCredentials(
+            client_id=client_id,
+            managed_identity_type="user",
+            managed_identity_client_id=managed_identity_client_id,
+            tenant_id=tenant_id,
+        )
+
+    return ManagedIdentityCredentials(client_id=managed_identity_client_id or client_id, tenant_id=tenant_id)
 
 
 class App(ActivityHandlerMixin):
@@ -116,7 +139,9 @@ class App(ActivityHandlerMixin):
         self._token_manager = TokenManager(
             credentials=self.credentials,
             cloud=self.cloud,
+            sharepoint_credentials=self._init_sharepoint_credentials(self.credentials),
         )
+        self._token_manager.log_credentials()
         self._token_provider = AppTokenProvider(self._token_manager, self.cloud)
 
         self.container = Container()
@@ -163,6 +188,8 @@ class App(ActivityHandlerMixin):
             state_loader=self._state_loader,
             oauth_registry=self._oauth_registry,
             reply_mode=self.options.reply_mode,
+            get_sharepoint_token=self._token_manager.get_sharepoint_token,
+            get_sharepoint_credential_kind=lambda: self._token_manager.sharepoint_credential_kind,
         )
         self.event_manager = EventManager(self._events)
         self.activity_processor.event_manager = self.event_manager
@@ -267,6 +294,8 @@ class App(ActivityHandlerMixin):
         if self._initialized:
             logger.warning("App is already initialized")
             return
+
+        self._token_manager.record_configured_credentials()
 
         try:
             # Initialize plugins first (they may register routes, e.g. BotBuilder's /api/messages)
@@ -681,6 +710,55 @@ class App(ActivityHandlerMixin):
 
         return None
 
+    def _init_certificate_credentials(
+        self, client_id: str, tenant_id: Optional[str]
+    ) -> Optional[ClientCertificateCredentials]:
+        """The certificate credentials from options and environment, or None when no certificate is set."""
+        client_certificate_path = self.options.client_certificate_path or os.getenv("CLIENT_CERTIFICATE_PATH")
+        client_certificate_base64 = self.options.client_certificate_base64 or os.getenv("CLIENT_CERTIFICATE_BASE64")
+        if not client_certificate_path and not client_certificate_base64:
+            return None
+
+        return ClientCertificateCredentials(
+            client_id=client_id,
+            client_certificate_path=client_certificate_path,
+            client_certificate_base64=client_certificate_base64,
+            client_certificate_password=self.options.client_certificate_password
+            or os.getenv("CLIENT_CERTIFICATE_PASSWORD"),
+            send_x5c=self.options.send_x5c or False,
+            tenant_id=tenant_id,
+        )
+
+    def _init_sharepoint_credentials(self, credentials: Optional[Credentials]) -> Optional[SharePointCredentials]:
+        """
+        Pick the credentials for the SharePoint tokens the file download helpers send. SharePoint doesn't support
+        tokens issued for a client secret for file downloads, so these are never one.
+
+        Uses the first of these that's set: ``managed_identity_client_id`` (a federated identity credential, or
+        the bot's own managed identity when it's the client ID), the certificate, the token provider, then
+        ``credentials`` unless those are a client secret. So the certificate is only used when
+        ``managed_identity_client_id`` isn't set. Never changes ``credentials``.
+        """
+        if credentials is None:
+            return None
+
+        client_id, tenant_id = credentials.client_id, credentials.tenant_id
+        managed_identity_client_id = self.options.managed_identity_client_id or os.getenv("MANAGED_IDENTITY_CLIENT_ID")
+        if managed_identity_client_id:
+            return _managed_identity_credentials(client_id, tenant_id, managed_identity_client_id)
+
+        certificate = self._init_certificate_credentials(client_id, tenant_id)
+        if certificate is not None:
+            return certificate
+
+        if self.options.token:
+            return TokenCredentials(client_id=client_id, tenant_id=tenant_id, token=self.options.token)
+
+        if isinstance(credentials, ClientCredentials):
+            return None
+
+        return credentials
+
     @overload
     def event(self, func_or_event_type: F) -> F:
         """Register event handler with auto-detected type from function signature."""
@@ -852,7 +930,7 @@ class App(ActivityHandlerMixin):
         )
 
     async def _get_agentic_graph_token(
-        self, identity: AgenticIdentity, tenant_id: Optional[str] = None
+        self, recipient: Account, tenant_id: Optional[str] = None
     ) -> Optional[TokenProtocol]:
         """
         Acquire a Graph token for an Agentic User, via the federated identity exchange the token manager already
@@ -861,18 +939,18 @@ class App(ActivityHandlerMixin):
         Separate from `_get_graph_token` because the identity differs, not merely the scope: this reads as the agent,
         so it sees the files shared with the agent rather than everything the app may read.
         """
-        if not identity.agentic_app_id or not identity.agentic_user_id:
+        if not recipient.agentic_app_id or not recipient.agentic_user_id:
             return None
 
         return await self._token_provider.get_agentic_user_token(
             self.cloud.graph_scope,
-            identity.agentic_app_id,
-            identity.agentic_user_id,
-            # The identity's own tenant wins when the platform sends one, then the tenant the activity arrived from.
+            recipient.agentic_app_id,
+            recipient.agentic_user_id,
+            # The recipient's own tenant wins when the platform sends one, then the tenant the activity arrived from.
             # The fallback to the app's configured tenant is deliberately not repeated here: `TokenManager` applies it
             # in `_resolve_tenant_id` and raises when neither is available, which is a better failure than silently
             # acquiring in the wrong directory.
-            identity.tenant_id or tenant_id,
+            recipient.tenant_id or tenant_id,
         )
 
     def get_app_graph(self, tenant_id: Optional[str] = None) -> "GraphServiceClient":

@@ -10,18 +10,24 @@ from ..custom_base_model import CustomBaseModel
 FILE_DOWNLOAD_INFO_CONTENT_TYPE = "application/vnd.microsoft.teams.file.download.info"
 """
 Content type of an inbound uploaded-file attachment.
-Its `content` is a `FileDownloadInfo` describing a file fetchable from a short-lived, pre-authorized download URL.
+Its `content` is a `FileDownloadInfo` describing a file fetchable from a short-lived download URL.
 """
 
 
 class FileDownloadInfo(CustomBaseModel):
     """
     The content of a `file.download.info` attachment, describing an uploaded file received in a personal (1:1) chat.
-    The file is fetched from the short-lived, pre-authorized `download_url` with a plain GET (no bearer token).
+    The file is fetched from the short-lived `download_url`, used as is. The URL may require the bot's app-only
+    SharePoint token, acquired in `tenant_id`.
     """
 
     download_url: Optional[str] = None
-    "Pre-authorized, short-lived URL the file can be fetched from with a plain GET (no bearer token)."
+    "Short-lived URL the file can be fetched from, used as is. It may require the bot's app-only SharePoint token for "
+    "the URL's host, sent in the `Authorization` header."
+
+    tenant_id: Optional[str] = None
+    "The tenant to acquire the bot's SharePoint token in when fetching `download_url`. When absent, the SDK uses the "
+    "conversation's tenant."
 
     unique_id: Optional[str] = None
     "The ODSP/OneDrive identifier for the file. Useful for correlation, dedup and logging, but not for retrieval: a "

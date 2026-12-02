@@ -3,6 +3,7 @@ Copyright (c) Microsoft Corporation. All rights reserved.
 Licensed under the MIT License.
 """
 
+import asyncio
 import base64
 import binascii
 import json
@@ -11,18 +12,45 @@ import re
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import Any, Optional, cast
-from urllib.parse import urlsplit
+from typing import Any, Literal, Optional, Union, assert_never, cast
+from urllib.parse import parse_qsl, urlsplit
 
 import httpx2
-from microsoft_teams.api import ConversationType
+from microsoft_teams.api import Account, ConversationType
 from microsoft_teams.common.http.client_token import Token, resolve_token
+from opentelemetry.trace import Span, SpanKind
+from opentelemetry.util.types import AttributeValue
 
+from ..diagnostics._constants import (
+    APP_ATTRIBUTE_NAMES,
+    APP_AUTH_CREDENTIAL_KINDS,
+    APP_AUTH_CREDENTIAL_USES,
+    APP_AUTH_FLOWS,
+    APP_AUTH_TENANT_SOURCES,
+    APP_AUTH_TOKEN_RESULTS,
+    APP_FILES_DOWNLOAD_ERROR_REASONS,
+    APP_FILES_DOWNLOAD_NO_TOKEN_REASONS,
+    APP_FILES_DOWNLOAD_TOKENS,
+    APP_FILES_DOWNLOAD_URL_EXPIRED,
+    APP_SPAN_NAMES,
+)
+from ..diagnostics._helpers import (
+    entra_error_code_of,
+    get_tracer,
+    record_exception,
+    record_files_download_request,
+)
+from .download_url_expiry import PRE_AUTHORIZED_PARAM, DownloadUrlExpiry, download_url_expiry
 from .errors import (
     FileAccessError,
     FileActor,
     FileCredentialError,
+    FileDownloadError,
+    FileDownloadReason,
+    FileError,
     FileScopeNotSupportedError,
+    FileSharePointTokenError,
+    FileSharePointTokenReason,
     FileUrlExpiredError,
     InlineImageAccessError,
     InlineImageTransformationError,
@@ -35,21 +63,27 @@ logger = logging.getLogger(__name__)
 # How much of an error body to keep. Enough for a Graph error envelope, small enough to never matter.
 _ERROR_BODY_LIMIT = 2048
 
+# How long an error body is waited on, in seconds. It only refines the error, so a host that sends the status and then
+# stalls the body must not hold the failure back.
+_ERROR_BODY_TIMEOUT_SECONDS = 5.0
+
+# A JSON content type, including `+json` types and SharePoint's `application/json;odata=…`.
+_JSON_CONTENT_TYPE = re.compile(r"[/+]json\b", re.IGNORECASE)
+
 
 @dataclass
 class FileFetchTarget:
     """The minimal file description the download dispatcher needs to open a byte stream."""
 
     scope: ConversationType
-    """Conversation scope; the dispatcher is keyed on this."""
+    """Conversation scope."""
 
     download_url: Optional[str] = None
-    """Short-lived, pre-authorized download URL (personal scope)."""
+    """Short-lived download URL (personal scope)."""
 
     content_url: Optional[str] = None
     """
-    Browsable URL to the item in OneDrive/SharePoint. Used as the Graph sharing locator when no `download_url` is
-    present.
+    Browsable URL to the item in OneDrive/SharePoint, used to read it through Graph on an agentic user's turn.
     """
 
     content_type: Optional[str] = None
@@ -60,6 +94,12 @@ class FileFetchTarget:
     How the file was attached; see `AttachmentStyle`.
     An `inlineImage` is read from `content_url` with the Bot API credential, in any scope.
     Defaults to `file`.
+    """
+
+    tenant_id: Optional[str] = None
+    """
+    The tenant to acquire the SharePoint token for `download_url` in, from the attachment. When absent,
+    `SharePointCredential.conversation_tenant_id` is used.
     """
 
 
@@ -108,6 +148,46 @@ class BotApiCredential:
     An inline image under a different URL is refused before the token is resolved.
     When absent, every inline image is refused.
     """
+
+
+@dataclass
+class SharePointCredential:
+    """
+    Supplies the bot's app-only SharePoint token for a personal file's `download_url`.
+
+    Built only for a turn without an agentic identity. Resolved at fetch time, so a turn that never downloads a file
+    never acquires one.
+    """
+
+    token: Callable[[str, str], Awaitable[Optional[str]]]
+    """
+    Acquires an app-only token for a scope in a tenant, as `token(scope, tenant_id)`. `None` means no token.
+
+    Raises `ClientSecretSharePointTokenError` when the token it got was issued for a client secret.
+    """
+
+    conversation_tenant_id: Optional[str] = None
+    """The conversation's tenant, used when the attachment carries no `tenant_id`."""
+
+    kind: Optional[str] = None
+    """
+    The kind of credential the token comes from, as reported in telemetry. `none` means no token is ever
+    available.
+    """
+
+
+class ClientSecretSharePointTokenError(Exception):
+    """
+    Raised by `SharePointCredential.token` when the token it got was issued for a client secret. SharePoint doesn't
+    support these for file downloads, so the token isn't sent, and only a pre-authorized download URL is fetched.
+    Internal.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(
+            "the SharePoint token was issued for a client secret, which SharePoint doesn't support for file downloads, "
+            "so it isn't sent"
+        )
 
 
 _SINGLE_DOT_SEGMENTS = frozenset({".", "%2e"})
@@ -190,19 +270,37 @@ class OpenedFileStream:
     """MIME type resolved from the response, falling back to the incoming file's."""
 
 
-def is_graph_route_open(scope: ConversationType, actor: Optional[FileActor]) -> bool:
+def is_agentic_user_scope(scope: ConversationType) -> bool:
     """
-    Whether a file that arrived with only a `content_url` may be read through Graph in this scope, as this actor.
+    Whether an agentic user's file in this scope may be read through Graph: `personal`, `groupChat` and `channel`.
 
-    Shared by the attachment mapper and the download dispatcher so the two cannot drift: a file `list()` surfaces on its
-    `content_url` is always one `download()` will open. `personal` is open to every actor. `groupChat` and `channel` are
-    open only to an agentic user, the only identity the platform delivers files to there at this time. Any other scope
-    stays closed.
+    Shared by the attachment mapper and the download dispatcher so the two cannot drift: a file `list()` surfaces on an
+    agentic user's turn is always one `download()` will open. Any other scope stays closed.
     """
-    if scope == "personal":
-        return True
+    return scope in ("personal", "groupChat", "channel")
 
-    return actor == "agentic_user" and scope in ("groupChat", "channel")
+
+def is_agentic_turn(recipient: Optional[Account]) -> bool:
+    """
+    Whether the inbound activity is from an agentic identity: its recipient's role is `agenticUser` (in any letter
+    case), or it has an agentic app ID, agentic user ID or agentic app blueprint ID. Such a turn never uses the bot's
+    SharePoint token.
+    """
+    if recipient is None:
+        return False
+
+    return (recipient.role or "").lower() == "agenticuser" or bool(
+        recipient.agentic_app_id or recipient.agentic_user_id or recipient.agentic_app_blueprint_id
+    )
+
+
+def is_teams_turn(channel_id: Optional[str]) -> bool:
+    """
+    Whether the inbound activity is from Teams, including a Teams sub-channel such as `msteams:COPILOT`. Only a Teams
+    turn uses the bot's SharePoint token. On any other channel the sender controls the attachment, so the bot's token
+    could be sent to any SharePoint file the bot can read.
+    """
+    return bool(channel_id) and str(channel_id).split(":", 1)[0] == "msteams"
 
 
 @asynccontextmanager
@@ -213,14 +311,27 @@ async def open_file_stream(
     client: Optional[httpx2.AsyncClient] = None,
     credential: Optional[GraphCredential] = None,
     bot_api_credential: Optional[BotApiCredential] = None,
+    sharepoint_credential: Optional[SharePointCredential] = None,
+    agentic_turn: bool = False,
+    teams_turn: bool = True,
 ) -> AsyncGenerator[OpenedFileStream]:
     """
-    Open a byte stream for an inbound file, keyed on its conversation scope so every scope's receive path extends this
-    one place rather than branching in callers.
+    Open a byte stream for an inbound file, so every scope's receive path extends this one place rather than branching
+    in callers.
 
-    `personal` takes either route. In `groupChat` and `channel` the platform delivers file attachments only to an
-    agentic user, each carrying just a `content_url`, so they open only through Graph, as `is_graph_route_open` decides.
-    Everything else raises `FileScopeNotSupportedError`.
+    On an agentic user's turn, a file is read as that user through Graph via its `content_url`, in `personal`,
+    `groupChat` and `channel`. On any other turn, a `personal` file is read from its `download_url`. Everything else
+    raises `FileScopeNotSupportedError`.
+
+    `credential` is the identity used to read the file through Graph. On an agentic user's turn the file is always read
+    this way.
+
+    `sharepoint_credential` is used for a personal file's `download_url` on a bot turn. When absent, only a
+    pre-authorized download URL is fetched, without a token, and any other URL fails without a request. Every agentic
+    turn has none, so the bot's token is never sent on an agent's behalf.
+
+    `agentic_turn` says the turn is from an agentic identity (see `is_agentic_turn`), so an error explains why there's
+    no SharePoint token. `teams_turn` says the turn is from Teams (see `is_teams_turn`), for the same reason.
     """
     # Inline images live on the Bot API, so neither file route nor its scope restriction applies.
     if target.attachment_style == "inlineImage":
@@ -228,22 +339,45 @@ async def open_file_stream(
             yield opened
         return
 
+    if credential is not None and credential.actor == "agentic_user":
+        async with _open_agentic_file_stream(target, client=client, credential=credential) as opened:
+            yield opened
+        return
+
     if target.scope == "personal":
         async with _open_personal_file_stream(
-            target, prior_fetch_succeeded=prior_fetch_succeeded, client=client, credential=credential
+            target,
+            prior_fetch_succeeded=prior_fetch_succeeded,
+            client=client,
+            sharepoint_credential=sharepoint_credential,
+            agentic_turn=agentic_turn,
+            teams_turn=teams_turn,
         ) as opened:
             yield opened
         return
 
-    # A `download_url` outside `personal` keeps the scope error: that route is unvalidated there, and Graph is never
-    # substituted for a URL the platform supplied.
-    actor = credential.actor if credential else None
-    if not target.download_url and target.content_url and is_graph_route_open(target.scope, actor):
-        async with _open_graph_file_stream(target, target.content_url, client=client, credential=credential) as opened:
-            yield opened
-        return
-
     raise FileScopeNotSupportedError(target.scope)
+
+
+@asynccontextmanager
+async def _open_agentic_file_stream(
+    target: FileFetchTarget,
+    *,
+    client: Optional[httpx2.AsyncClient],
+    credential: GraphCredential,
+) -> AsyncGenerator[OpenedFileStream]:
+    """
+    Read a file on an agentic user's turn, through Graph via its `content_url`, as the agentic user. The bot's
+    SharePoint token is never requested or sent.
+    """
+    if not is_agentic_user_scope(target.scope):
+        raise FileScopeNotSupportedError(target.scope)
+
+    if not target.content_url:
+        raise RuntimeError("cannot download file: no content URL is available")
+
+    async with _open_graph_file_stream(target, target.content_url, client=client, credential=credential) as opened:
+        yield opened
 
 
 async def _send_following_https_redirects(http: httpx2.AsyncClient, request: httpx2.Request) -> httpx2.Response:
@@ -278,6 +412,9 @@ async def _send_following_https_redirects(http: httpx2.AsyncClient, request: htt
         await response.aclose()
         response = await http.send(next_request, stream=True, follow_redirects=False)
 
+    if not response.is_redirect or response.next_request is None:
+        return response
+
     await response.aclose()
     raise RuntimeError("cannot download file: too many redirects")
 
@@ -288,31 +425,14 @@ async def _open_personal_file_stream(
     *,
     prior_fetch_succeeded: bool,
     client: Optional[httpx2.AsyncClient],
-    credential: Optional[GraphCredential],
+    sharepoint_credential: Optional[SharePointCredential],
+    agentic_turn: bool,
+    teams_turn: bool,
 ) -> AsyncGenerator[OpenedFileStream]:
     url = target.download_url
 
-    # The Agentic User case: a browsable `content_url` arrives in place of a `download_url`, so Graph is the only
-    # route to the bytes.
     if not url:
-        if not target.content_url:
-            raise RuntimeError("cannot download file: no download URL is available")
-
-        async with _open_graph_file_stream(target, target.content_url, client=client, credential=credential) as opened:
-            yield opened
-        return
-
-    # Unreachable today: the platform's agentic path never sets a download URL, which is the only reason the arm above
-    # always fires for an agent. If that ever changes, the bytes still arrive and nothing fails, but they are fetched
-    # unauthenticated and attributed to nobody, so the switch away from the agent's own identity would be invisible
-    # except in an audit log. Warn rather than reroute: rerouting would ignore a working URL, which is the escalation
-    # the automatic-credential rule exists to prevent.
-    if credential is not None and credential.actor == "agentic_user":
-        logger.warning(
-            "an agentic turn received a file carrying a pre-authorized download URL, which the platform did not "
-            "previously send to agents. The SDK is using that URL, so these bytes are not attributed to the agentic "
-            "user."
-        )
+        raise RuntimeError("cannot download file: no download URL is available")
 
     if not url.lower().startswith("https://"):
         raise RuntimeError("cannot download file: download URL must use https")
@@ -321,28 +441,30 @@ async def _open_personal_file_stream(
     http = client or httpx2.AsyncClient()
 
     try:
-        # Plain GET with no bearer token: the download URL embeds its own `tempauth` credential, and attaching a
-        # credential can get the request rejected. The shared client is configured with the bot's default headers,
-        # so strip `Authorization` off this request rather than assuming the client carries none; otherwise it
-        # would be sent to a third-party storage host.
-        request = http.build_request("GET", url)
-        request.headers.pop("Authorization", None)
+        with get_tracer().start_as_current_span(
+            APP_SPAN_NAMES.files_download,
+            kind=SpanKind.INTERNAL,
+            record_exception=False,
+            set_status_on_exception=False,
+        ) as span:
+            try:
+                response = await _fetch_personal_file(
+                    http,
+                    url,
+                    target,
+                    span,
+                    prior_fetch_succeeded=prior_fetch_succeeded,
+                    sharepoint_credential=sharepoint_credential,
+                    agentic_turn=agentic_turn,
+                    teams_turn=teams_turn,
+                )
+            except BaseException as err:
+                # A cancelled download is recorded as an error too, as any other exception is.
+                record_exception(span, err)
+                raise
 
-        # Redirects are followed, because without it a storage 302 never resolves: it is not 2xx, so it would fall
-        # through to the `not response.is_success` arm below and surface as "failed to download file: 302 Found".
-        # They are followed one hop at a time so a downgrade to plaintext can be refused.
-        response = await _send_following_https_redirects(http, request)
-
+        # The span ends here, so it covers the request but not the caller reading the bytes.
         try:
-            if response.status_code in (401, 403):
-                # Terminal. The URL carried its own credential and that credential has lapsed, and the SDK does not
-                # perform a fallback via app identity or user-delegated permissions on the developer's behalf. The
-                # file has to be sent again.
-                raise FileUrlExpiredError("reread" if prior_fetch_succeeded else "first_fetch")
-
-            if not response.is_success:
-                raise RuntimeError(f"failed to download file: {response.status_code} {response.reason_phrase}".strip())
-
             content_type = response.headers.get("content-type") or target.content_type or "application/octet-stream"
             yield OpenedFileStream(chunks=response.aiter_bytes(), source_url=url, content_type=content_type)
         finally:
@@ -350,6 +472,234 @@ async def _open_personal_file_stream(
     finally:
         if owns_client:
             await http.aclose()
+
+
+async def _fetch_personal_file(
+    http: httpx2.AsyncClient,
+    url: str,
+    target: FileFetchTarget,
+    span: Span,
+    *,
+    prior_fetch_succeeded: bool,
+    sharepoint_credential: Optional[SharePointCredential],
+    agentic_turn: bool,
+    teams_turn: bool,
+) -> httpx2.Response:
+    """
+    Fetch a personal file's `download_url`, with the bot's app-only SharePoint token when one can be acquired, and
+    record on `span` whether a token was sent and the response's status.
+
+    Without a token, only a pre-authorized URL is sent. Any other URL raises `FileSharePointTokenError` without a
+    request, because SharePoint would reject it, or `FileError` when the URL isn't on SharePoint or OneDrive or the
+    turn isn't from Teams. A
+    response whose status isn't a success raises `FileUrlExpiredError`, `FileAccessError` or `FileDownloadError`.
+
+    Returns the response, still streaming, only when it succeeded. The caller closes it.
+    """
+    bearer, no_token_reason, failure = await _try_resolve_sharepoint_token(
+        url, target, sharepoint_credential, agentic_turn=agentic_turn, teams_turn=teams_turn
+    )
+    credential_kind = sharepoint_credential.kind if sharepoint_credential else APP_AUTH_CREDENTIAL_KINDS.none
+    pre_authorized = _is_pre_authorized_url(url)
+    stopped = not bearer and not pre_authorized
+
+    # Low-cardinality only, since the counter shares them. Never the URL, which can carry a credential of its own.
+    attributes: dict[str, AttributeValue] = {
+        APP_ATTRIBUTE_NAMES.files_download_token: (
+            APP_FILES_DOWNLOAD_TOKENS.sent if bearer else APP_FILES_DOWNLOAD_TOKENS.not_sent
+        ),
+        APP_ATTRIBUTE_NAMES.files_download_url_pre_authorized: pre_authorized,
+        APP_ATTRIBUTE_NAMES.files_download_stopped: stopped,
+    }
+    if no_token_reason:
+        attributes[APP_ATTRIBUTE_NAMES.files_download_no_token_reason] = _no_token_reason_attribute(no_token_reason)
+    if credential_kind:
+        attributes[APP_ATTRIBUTE_NAMES.auth_credential_kind] = credential_kind
+    span.set_attributes(attributes)
+
+    if stopped:
+        # Only a pre-authorized URL works without a token. SharePoint would reject any other with a 401 that doesn't say
+        # why, so the request isn't sent and the error says why instead.
+        record_files_download_request(attributes)
+        if no_token_reason == "not_sharepoint":
+            stop_error: FileError = FileError(_NOT_SHAREPOINT_MESSAGE)
+        elif no_token_reason == "not_teams":
+            stop_error = FileError(_NOT_TEAMS_MESSAGE)
+        else:
+            stop_error = FileSharePointTokenError(no_token_reason or "credential_failed")
+        if failure is not None:
+            raise stop_error from failure
+        raise stop_error
+
+    if not bearer:
+        logger.debug("no SharePoint token, so the pre-authorized download URL is sent without one")
+
+    # Send only the bot's SharePoint token, or nothing. The shared client is configured with the bot's default
+    # headers, so strip `Authorization` off this request rather than assuming the client carries none; otherwise
+    # the client's own token would be sent to file storage.
+    request = http.build_request("GET", url)
+    request.headers.pop("Authorization", None)
+    if bearer:
+        request.headers["Authorization"] = f"Bearer {bearer}"
+
+    try:
+        # Redirects are followed, because without it a storage 302 never resolves: it isn't 2xx, so it would fall
+        # through to the error arm below and raise `FileDownloadError` with reason `failed`.
+        # They are followed one hop at a time so a downgrade to plaintext can be refused.
+        response = await _send_following_https_redirects(http, request)
+    except BaseException as error:
+        # Counted when the request fails, and also when the caller is cancelled while it's in flight, with which one
+        # it was. The error itself is raised unchanged.
+        attributes[APP_ATTRIBUTE_NAMES.files_download_error_reason] = (
+            APP_FILES_DOWNLOAD_ERROR_REASONS.cancelled
+            if isinstance(error, asyncio.CancelledError)
+            else APP_FILES_DOWNLOAD_ERROR_REASONS.network
+        )
+        span.set_attributes(attributes)
+        record_files_download_request(attributes)
+        raise
+
+    attributes[APP_ATTRIBUTE_NAMES.http_response_status_code] = response.status_code
+    span.set_attribute(APP_ATTRIBUTE_NAMES.http_response_status_code, response.status_code)
+
+    if response.is_success:
+        record_files_download_request(attributes)
+        return response
+
+    # Classified before the request is counted, so the counter gets the error reason too. The request was sent, so
+    # it's counted even when the caller is cancelled while the error body is read.
+    try:
+        error = await _download_url_error(
+            url, response, attributes, span, token_sent=bool(bearer), prior_fetch_succeeded=prior_fetch_succeeded
+        )
+    finally:
+        record_files_download_request(attributes)
+        await response.aclose()
+    raise error
+
+
+def _download_url_refused_error(
+    status: int, error_code: Optional[str], expiry: Literal["fresh", "unknown"]
+) -> FileAccessError:
+    """
+    The error for SharePoint refusing the bot's request for a download URL that isn't known to have expired.
+
+    Never the URL or the response body: telemetry records this message on the download span.
+    """
+    answer = f"status {status}, code {error_code}" if error_code else f"status {status}"
+    if expiry == "fresh":
+        why = "The download URL hasn't expired, so sending the file again likely won't help."
+    else:
+        why = (
+            "The download URL's expiry couldn't be read, so it isn't known to have expired. If the file wasn't sent "
+            "recently, it may have to be sent again."
+        )
+    return FileAccessError(
+        status,
+        "app",
+        error_code=error_code,
+        message=f"cannot download file: SharePoint refused the request as the app ({answer}). {why}",
+    )
+
+
+async def _download_url_error(
+    url: str,
+    response: httpx2.Response,
+    attributes: dict[str, AttributeValue],
+    span: Span,
+    *,
+    token_sent: bool,
+    prior_fetch_succeeded: bool,
+) -> Union[FileUrlExpiredError, FileAccessError, FileDownloadError]:
+    """
+    The error for a `download_url` request whose status isn't a success, with why recorded on `span` and in
+    `attributes`, which the requests counter shares.
+
+    On a `401` or `403`, the URL's expiry tells an expired URL from a request SharePoint refused. With no token sent,
+    the URL's own grant is all that authorized it, so it raises `FileUrlExpiredError` unless the grant is still valid.
+    With a token sent, it raises `FileUrlExpiredError` only when the grant has expired. Otherwise it raises
+    `FileAccessError` as the app. The expiry is read only after the refusal. Never before sending, because the bot's
+    clock and SharePoint's can differ.
+    """
+    # Only a small JSON body's error code is kept, never the body. Any other body, such as SharePoint's HTML 401,
+    # carries no code and is closed unread.
+    error_code: Optional[str] = None
+    if _is_json_content_type(response.headers.get("content-type")):
+        error_code = _extract_service_error_code(await _read_error_body(response))
+
+    if error_code:
+        # On the span only, because the counter's attributes have to stay low-cardinality.
+        span.set_attribute(APP_ATTRIBUTE_NAMES.files_download_error_code, error_code)
+
+    error: Union[FileUrlExpiredError, FileAccessError, FileDownloadError]
+    if response.status_code in (401, 403):
+        expiry = download_url_expiry(url)
+        attributes[APP_ATTRIBUTE_NAMES.files_download_url_expired] = _url_expired_attribute(expiry)
+
+        # An expired URL is terminal. The SDK doesn't fall back to another identity on the developer's behalf, so the
+        # file has to be sent again.
+        if expiry == "expired" or (not token_sent and expiry == "unknown"):
+            error = FileUrlExpiredError("reread" if prior_fetch_succeeded else "first_fetch")
+            error_reason = APP_FILES_DOWNLOAD_ERROR_REASONS.expired
+        else:
+            error = _download_url_refused_error(response.status_code, error_code, expiry)
+            error_reason = APP_FILES_DOWNLOAD_ERROR_REASONS.refused
+    else:
+        retry_after = _retry_after_of(response)
+        reason = _download_reason_of(response.status_code, retry_after)
+        error = FileDownloadError(reason, response.status_code, error_code=error_code, retry_after=retry_after)
+        error_reason = _download_reason_attribute(reason)
+
+    attributes[APP_ATTRIBUTE_NAMES.files_download_error_reason] = error_reason
+    span.set_attributes(attributes)
+    return error
+
+
+def _download_reason_of(status: int, retry_after: Optional[str]) -> FileDownloadReason:
+    """Why a request whose status isn't a success failed, for any status but a `401` or `403` on a download URL."""
+    if status == 404:
+        return "not_found"
+
+    # A 503 with Retry-After asks the caller to back off, as a 429 does. Without it, it's an outage.
+    if status == 429 or (status == 503 and retry_after):
+        return "throttled"
+
+    return "failed"
+
+
+def _download_reason_attribute(reason: FileDownloadReason) -> str:
+    """
+    The `files.download.error_reason` value for a reason. Exhaustive, so a new reason fails type checking here rather
+    than going unrecorded.
+    """
+    if reason == "not_found":
+        return APP_FILES_DOWNLOAD_ERROR_REASONS.not_found
+    if reason == "throttled":
+        return APP_FILES_DOWNLOAD_ERROR_REASONS.throttled
+    if reason == "failed":
+        return APP_FILES_DOWNLOAD_ERROR_REASONS.failed
+    assert_never(reason)
+
+
+def _url_expired_attribute(expiry: DownloadUrlExpiry) -> str:
+    """The `files.download.url.expired` value for the URL's expiry. Exhaustive, as above."""
+    if expiry == "expired":
+        return APP_FILES_DOWNLOAD_URL_EXPIRED.expired
+    if expiry == "fresh":
+        return APP_FILES_DOWNLOAD_URL_EXPIRED.fresh
+    if expiry == "unknown":
+        return APP_FILES_DOWNLOAD_URL_EXPIRED.unknown
+    assert_never(expiry)
+
+
+def _retry_after_of(response: httpx2.Response) -> Optional[str]:
+    """The `Retry-After` header's value, or `None` when it's absent or blank."""
+    return response.headers.get("retry-after", "").strip() or None
+
+
+def _is_json_content_type(content_type: Optional[str]) -> bool:
+    """Whether a response's content type is JSON, including `+json` types and SharePoint's `;odata=` parameters."""
+    return bool(content_type and _JSON_CONTENT_TYPE.search(content_type))
 
 
 @asynccontextmanager
@@ -363,7 +713,7 @@ async def _open_graph_file_stream(
     """
     Fetch bytes by resolving the item through Graph's `/shares` endpoint.
 
-    Unlike the pre-authorized path, which strips `Authorization` because the URL carries its own credential, this is
+    Unlike a personal pre-authorized `download_url`, which is fetched without a token when none can be acquired, this is
     an ordinary authenticated Graph call and fails without a bearer token.
     """
     actor = credential.actor if credential else None
@@ -381,8 +731,8 @@ async def _open_graph_file_stream(
     http = client or httpx2.AsyncClient()
 
     try:
-        # Authentication belongs to the branch, never the downloader: the pre-authorized path strips `Authorization`
-        # because that URL carries its own credential, this one requires it.
+        # Authentication belongs to the branch, never the downloader: each path sends its own token, or none, and
+        # this one requires the Graph token.
         request = http.build_request("GET", url, headers={"Authorization": f"Bearer {token}"})
         response = await _send_following_https_redirects(http, request)
 
@@ -495,18 +845,20 @@ async def _read_error_body(response: httpx2.Response) -> Optional[str]:
     Reads at most `_ERROR_BODY_LIMIT` bytes rather than buffering the whole body: this runs on a stream the SDK does
     not size, and the text only ever lands in an exception message. A body large enough to be cut off will not parse
     as JSON, which is fine, because the raw fallback is what a body that shape deserves anyway. A stream can be
-    consumed only once, so a caller that wants both the message and the code parses this one string twice.
+    consumed only once, so a caller that wants both the message and the code parses this one string twice. A body
+    that isn't complete within `_ERROR_BODY_TIMEOUT_SECONDS` reads as `None`, so the error is raised by its status.
     """
     try:
         collected = bytearray()
-        async for chunk in response.aiter_bytes():
-            # Trimmed as it arrives rather than after the loop: extending by a whole chunk and checking afterwards
-            # lets one large chunk decide the buffer, and the host returning the error is not one the SDK controls.
-            collected.extend(chunk[: _ERROR_BODY_LIMIT - len(collected)])
-            if len(collected) >= _ERROR_BODY_LIMIT:
-                break
+        async with asyncio.timeout(_ERROR_BODY_TIMEOUT_SECONDS):
+            async for chunk in response.aiter_bytes():
+                # Trimmed as it arrives rather than after the loop: extending by a whole chunk and checking afterwards
+                # lets one large chunk decide the buffer, and the host returning the error is not one the SDK controls.
+                collected.extend(chunk[: _ERROR_BODY_LIMIT - len(collected)])
+                if len(collected) >= _ERROR_BODY_LIMIT:
+                    break
         return bytes(collected).decode("utf-8", errors="replace")
-    except Exception:  # noqa: BLE001 - diagnostics must never mask the error being raised
+    except Exception:  # noqa: BLE001 - diagnostics must never mask the error being raised, a timeout included
         return None
 
 
@@ -573,6 +925,191 @@ async def _try_resolve_token(credential: Optional[GraphCredential]) -> tuple[Opt
         failure = str(err)
         logger.debug(f"could not acquire a Graph token: {failure}")
         return None, failure
+
+
+_NoTokenReason = Union[FileSharePointTokenReason, Literal["not_sharepoint", "not_teams"]]
+"""
+Why a download had no SharePoint token. `not_sharepoint` means the download URL isn't on SharePoint or OneDrive, and
+`not_teams` means the turn isn't from Teams. Neither is a problem with the bot's credential, so they raise `FileError`
+rather than `FileSharePointTokenError`.
+"""
+
+_NOT_SHAREPOINT_MESSAGE = (
+    "cannot download file: the download URL isn't on SharePoint or OneDrive, so the bot's SharePoint token wasn't "
+    "sent, and only pre-authorized download URLs are fetched without one. No request was sent. Teams file attachments "
+    "are always on SharePoint or OneDrive, so check where this attachment came from."
+)
+
+_NOT_TEAMS_MESSAGE = (
+    "cannot download file: the turn isn't from Teams, so the bot's SharePoint token wasn't sent, and only "
+    "pre-authorized download URLs are fetched without one. No request was sent. On any other channel the sender "
+    "controls the attachment, so the bot's token could be sent to any SharePoint file the bot can read."
+)
+
+
+async def _try_resolve_sharepoint_token(
+    url: str,
+    target: FileFetchTarget,
+    sharepoint_credential: Optional[SharePointCredential],
+    *,
+    agentic_turn: bool,
+    teams_turn: bool,
+) -> tuple[Optional[str], Optional[_NoTokenReason], Optional[Exception]]:
+    """
+    Resolve the bot's app-only SharePoint token for a personal file's `download_url`, without raising. Returns the
+    token, or None, the reason there's none, and the failure when there was one.
+
+    The token is scoped to the URL's origin and acquired in the attachment's tenant, or the conversation's when the
+    attachment has none. When no token can be acquired, for example because the bot has no service principal in that
+    tenant, this returns why, so the caller can decide whether to send the request.
+    """
+    if sharepoint_credential is None:
+        if not teams_turn:
+            return None, "not_teams", None
+        return None, "agentic_identity" if agentic_turn else "no_credential", None
+
+    if sharepoint_credential.kind == APP_AUTH_CREDENTIAL_KINDS.none:
+        return None, "no_credential", None
+
+    tenant_id = target.tenant_id or sharepoint_credential.conversation_tenant_id
+
+    if not tenant_id:
+        logger.debug("no tenantId on the file attachment or the conversation, so no SharePoint token was requested")
+        return None, "no_tenant", None
+
+    if not target.tenant_id:
+        logger.debug(f"no tenantId on the file attachment; using the conversation tenant '{tenant_id}'")
+
+    scope = f"{_origin_of(url)}/.default"
+    attributes: dict[str, AttributeValue] = {
+        APP_ATTRIBUTE_NAMES.auth_flow: APP_AUTH_FLOWS.app_only,
+        APP_ATTRIBUTE_NAMES.auth_credential_use: APP_AUTH_CREDENTIAL_USES.sharepoint,
+        APP_ATTRIBUTE_NAMES.auth_scope: scope,
+        APP_ATTRIBUTE_NAMES.auth_tenant_source: (
+            APP_AUTH_TENANT_SOURCES.attachment if target.tenant_id else APP_AUTH_TENANT_SOURCES.conversation
+        ),
+    }
+    if sharepoint_credential.kind:
+        attributes[APP_ATTRIBUTE_NAMES.auth_credential_kind] = sharepoint_credential.kind
+
+    with get_tracer().start_as_current_span(
+        APP_SPAN_NAMES.auth_outbound,
+        kind=SpanKind.CLIENT,
+        attributes=attributes,
+        record_exception=False,
+        set_status_on_exception=False,
+    ) as span:
+        try:
+            token = await sharepoint_credential.token(scope, tenant_id)
+        except ClientSecretSharePointTokenError:
+            # Not a failure to get a token: the credential gave one issued for a client secret, and it warned once
+            # already.
+            span.set_attribute(APP_ATTRIBUTE_NAMES.auth_token_result, APP_AUTH_TOKEN_RESULTS.none)
+            logger.debug("the SharePoint token was issued for a client secret, so it isn't sent")
+            return None, "client_secret_token", None
+        except Exception as err:  # noqa: BLE001 - any acquisition failure degrades to "no token", by design
+            span.set_attribute(APP_ATTRIBUTE_NAMES.auth_token_result, APP_AUTH_TOKEN_RESULTS.failed)
+            error_code = entra_error_code_of(err)
+            if error_code:
+                span.set_attribute(APP_ATTRIBUTE_NAMES.auth_error_code, error_code)
+            record_exception(span, err)
+            logger.debug(f"could not acquire a SharePoint token: {err}")
+            return None, "credential_failed", err
+
+        if not token:
+            span.set_attribute(APP_ATTRIBUTE_NAMES.auth_token_result, APP_AUTH_TOKEN_RESULTS.none)
+            logger.debug("no SharePoint token was returned")
+            return None, "credential_failed", None
+
+        # The scope comes from the URL, and Entra also issues tokens for hosts that aren't SharePoint, such as Graph.
+        # Checking the token's audience rather than the host covers every SharePoint and OneDrive host, including ones
+        # this SDK doesn't know about.
+        is_sharepoint = _is_sharepoint_token(token)
+        if is_sharepoint is None:
+            span.set_attribute(APP_ATTRIBUTE_NAMES.auth_token_result, APP_AUTH_TOKEN_RESULTS.failed)
+            unreadable = ValueError("the SharePoint token couldn't be read, so it couldn't be checked before sending")
+            record_exception(span, unreadable)
+            logger.debug("the SharePoint token couldn't be read, so it isn't sent")
+            return None, "credential_failed", unreadable
+        if not is_sharepoint:
+            span.set_attribute(APP_ATTRIBUTE_NAMES.auth_token_result, APP_AUTH_TOKEN_RESULTS.none)
+            logger.debug("the download URL isn't on SharePoint or OneDrive, so the token acquired for it isn't sent")
+            return None, "not_sharepoint", None
+
+        span.set_attribute(APP_ATTRIBUTE_NAMES.auth_token_result, APP_AUTH_TOKEN_RESULTS.acquired)
+        logger.debug(f"sending an app-only SharePoint token for '{scope}'")
+        return token, None, None
+
+
+def _no_token_reason_attribute(reason: _NoTokenReason) -> str:
+    """
+    The `files.download.no_token_reason` value for a reason. Exhaustive, so a new reason fails type checking here
+    rather than going unrecorded.
+    """
+    if reason == "no_credential":
+        return APP_FILES_DOWNLOAD_NO_TOKEN_REASONS.no_credential
+    if reason == "agentic_identity":
+        return APP_FILES_DOWNLOAD_NO_TOKEN_REASONS.agentic_identity
+    if reason == "credential_failed":
+        return APP_FILES_DOWNLOAD_NO_TOKEN_REASONS.credential_failed
+    if reason == "no_tenant":
+        return APP_FILES_DOWNLOAD_NO_TOKEN_REASONS.no_tenant
+    if reason == "client_secret_token":
+        return APP_FILES_DOWNLOAD_NO_TOKEN_REASONS.client_secret_token
+    if reason == "not_sharepoint":
+        return APP_FILES_DOWNLOAD_NO_TOKEN_REASONS.not_sharepoint
+    if reason == "not_teams":
+        return APP_FILES_DOWNLOAD_NO_TOKEN_REASONS.not_teams
+    assert_never(reason)
+
+
+def _is_sharepoint_token(token: str) -> Optional[bool]:
+    """
+    Whether a token was issued for SharePoint, read from its `aud` claim without verifying it, or `None` when the
+    token can't be read.
+
+    Entra sets the audience to SharePoint's app ID, alone or followed by `/` and the host, or to the URL that was
+    requested. A URL counts only on a known SharePoint host, because Entra also sets URL audiences for other services,
+    such as `https://graph.microsoft.com`. Not verified, because this only decides whether to send the token, and
+    SharePoint verifies it.
+    """
+    # token_manager imports this module, so importing it at the top would be circular.
+    from ..token_manager import is_sharepoint_scope
+
+    try:
+        payload = token.split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+    except (IndexError, ValueError, binascii.Error, UnicodeDecodeError):
+        return None
+    if not isinstance(claims, dict):
+        return None
+    audience = cast(dict[str, Any], claims).get("aud")
+    if not isinstance(audience, str):
+        return None
+    return is_sharepoint_scope(audience)
+
+
+def _origin_of(url: str) -> str:
+    """The URL's `scheme://host[:port]`, lowercased, with the scheme's default port dropped."""
+    parts = urlsplit(url)
+    scheme = parts.scheme.lower()
+    host = parts.hostname or ""
+    host = f"[{host}]" if ":" in host else host
+    port = parts.port
+
+    if port is None or port == {"http": 80, "https": 443}.get(scheme):
+        return f"{scheme}://{host}"
+
+    return f"{scheme}://{host}:{port}"
+
+
+def _is_pre_authorized_url(url: str) -> bool:
+    """Whether a download URL is pre-authorized, read from its query. Only this is recorded, never the URL."""
+    try:
+        query = urlsplit(url).query
+    except ValueError:
+        return False
+    return any(key.lower() == PRE_AUTHORIZED_PARAM for key, _ in parse_qsl(query, keep_blank_values=True))
 
 
 def _permissions_of(token: str) -> Optional[list[str]]:

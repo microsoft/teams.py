@@ -543,10 +543,8 @@ class TestApp:
 
         get_app_token.assert_awaited_once_with(PUBLIC.graph_scope, "credentials-tenant")
 
-    # The guard on `_get_agentic_graph_token`. A blueprint-level identity names no agentic user, so there is nobody to
-    # acquire as, and the guard must refuse WITHOUT reaching the token provider. That shape is reachable rather than
-    # hypothetical: an AgenticIdentity materializes whenever the blueprint id is present, so an activity can carry one
-    # that names no instance and no user. TypeScript pins the same condition in app.spec.ts.
+    # The guard on `_get_agentic_graph_token`: without both the agentic app ID and the agentic user ID there is nobody
+    # to acquire as, so it must refuse without reaching the token provider.
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "agentic_app_id,agentic_user_id",
@@ -557,12 +555,12 @@ class TestApp:
             ("d94529f7-d988-4caa-8635-a47201acec74", ""),
         ],
     )
-    async def test_get_agentic_graph_token_refuses_an_identity_naming_no_agentic_user(
+    async def test_get_agentic_graph_token_refuses_a_recipient_without_both_ids(
         self, agentic_app_id: Optional[str], agentic_user_id: Optional[str]
     ):
         app = App(client_id="test-client-id", client_secret="test-secret")
-        identity = AgenticIdentity(
-            agentic_app_blueprint_id="blueprint-id",
+        recipient = Account(
+            id="bot-id",
             agentic_app_id=agentic_app_id,
             agentic_user_id=agentic_user_id,
             tenant_id="tenant-id",
@@ -571,7 +569,7 @@ class TestApp:
         with patch.object(
             app.token_provider, "get_agentic_user_token", autospec=True, return_value=None
         ) as get_agentic_user_token:
-            token = await app._get_agentic_graph_token(identity)
+            token = await app._get_agentic_graph_token(recipient)
 
         assert token is None
 
@@ -580,10 +578,10 @@ class TestApp:
 
     # The complementary case, so the parametrized test above cannot pass by the guard rejecting everything.
     @pytest.mark.asyncio
-    async def test_get_agentic_graph_token_acquires_for_a_complete_identity(self):
+    async def test_get_agentic_graph_token_acquires_with_the_app_and_user_ids(self):
         app = App(client_id="test-client-id", client_secret="test-secret")
-        identity = AgenticIdentity(
-            agentic_app_blueprint_id="blueprint-id",
+        recipient = Account(
+            id="bot-id",
             agentic_app_id="d94529f7-d988-4caa-8635-a47201acec74",
             agentic_user_id="31e29ddb-e4ce-427e-8bda-1a37eb12d43f",
             tenant_id="tenant-id",
@@ -592,7 +590,7 @@ class TestApp:
         with patch.object(
             app.token_provider, "get_agentic_user_token", autospec=True, return_value=None
         ) as get_agentic_user_token:
-            await app._get_agentic_graph_token(identity)
+            await app._get_agentic_graph_token(recipient)
 
         get_agentic_user_token.assert_awaited_once_with(
             PUBLIC.graph_scope,
@@ -603,12 +601,12 @@ class TestApp:
 
     @pytest.mark.asyncio
     async def test_get_agentic_graph_token_prefers_the_activity_tenant_over_the_configured_one(self):
-        # `AgenticIdentity.tenant_id` is optional. Without the activity's tenant the acquisition falls back to the
+        # The recipient's `tenant_id` is optional. Without the activity's tenant the acquisition falls back to the
         # app's *configured* tenant, so a multi-tenant app would request a token in the wrong tenant and the download
         # would fail as an access error rather than anything that names the real cause.
         app = App(client_id="test-client-id", client_secret="test-secret", tenant_id="configured-tenant")
-        identity = AgenticIdentity(
-            agentic_app_blueprint_id="blueprint-id",
+        recipient = Account(
+            id="bot-id",
             agentic_app_id="d94529f7-d988-4caa-8635-a47201acec74",
             agentic_user_id="31e29ddb-e4ce-427e-8bda-1a37eb12d43f",
             tenant_id=None,
@@ -617,7 +615,7 @@ class TestApp:
         with patch.object(
             app.token_provider, "get_agentic_user_token", autospec=True, return_value=None
         ) as get_agentic_user_token:
-            await app._get_agentic_graph_token(identity, "activity-tenant")
+            await app._get_agentic_graph_token(recipient, "activity-tenant")
 
         get_agentic_user_token.assert_awaited_once_with(
             PUBLIC.graph_scope,
@@ -627,12 +625,12 @@ class TestApp:
         )
 
     @pytest.mark.asyncio
-    async def test_get_agentic_graph_token_keeps_the_identity_tenant_when_the_platform_sends_one(self):
-        # The identity's own tenant is more specific than the conversation's, so it still wins. Without this the test
+    async def test_get_agentic_graph_token_keeps_the_recipient_tenant_when_the_platform_sends_one(self):
+        # The recipient's own tenant is more specific than the conversation's, so it still wins. Without this the test
         # above would also pass if the activity tenant simply overwrote everything.
         app = App(client_id="test-client-id", client_secret="test-secret", tenant_id="configured-tenant")
-        identity = AgenticIdentity(
-            agentic_app_blueprint_id="blueprint-id",
+        recipient = Account(
+            id="bot-id",
             agentic_app_id="d94529f7-d988-4caa-8635-a47201acec74",
             agentic_user_id="31e29ddb-e4ce-427e-8bda-1a37eb12d43f",
             tenant_id="identity-tenant",
@@ -641,7 +639,7 @@ class TestApp:
         with patch.object(
             app.token_provider, "get_agentic_user_token", autospec=True, return_value=None
         ) as get_agentic_user_token:
-            await app._get_agentic_graph_token(identity, "activity-tenant")
+            await app._get_agentic_graph_token(recipient, "activity-tenant")
 
         get_agentic_user_token.assert_awaited_once_with(
             PUBLIC.graph_scope,

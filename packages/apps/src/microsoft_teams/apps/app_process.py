@@ -8,9 +8,9 @@ from time import perf_counter
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional, TypeGuard, Union, cast
 
 from microsoft_teams.api import (
+    Account,
     ActivityBase,
     ActivityTypeAdapter,
-    AgenticIdentity,
     ApiClient,
     ApiClientSettings,
     ConversationReference,
@@ -42,7 +42,12 @@ from .diagnostics._helpers import (
     record_turn_duration,
 )
 from .events import ActivityEvent, ActivityResponseEvent, ActivitySentEvent, ErrorEvent
-from .files_credential import select_files_credential, select_inline_image_credential
+from .files_credential import (
+    is_agentic_user_turn,
+    select_files_credential,
+    select_inline_image_credential,
+    select_sharepoint_credential,
+)
 from .oauth_flow import OAuthFlowRegistry
 from .plan import Plan
 from .plugins import PluginActivityEvent, PluginBase
@@ -73,7 +78,7 @@ class ActivityProcessor:
         http_client: Client,
         token_provider: AppTokenProvider,
         get_app_graph_token: Callable[[Optional[str]], Awaitable[Optional[TokenProtocol]]],
-        get_agentic_graph_token: Callable[[AgenticIdentity, Optional[str]], Awaitable[Optional[TokenProtocol]]],
+        get_agentic_graph_token: Callable[[Account, Optional[str]], Awaitable[Optional[TokenProtocol]]],
         api_client_settings: Optional[ApiClientSettings],
         cloud: CloudEnvironment = PUBLIC,
         graph_base_url_root: Optional[str] = None,
@@ -82,6 +87,12 @@ class ActivityProcessor:
         state_loader: Optional[TurnStateLoader] = None,
         oauth_registry: Optional[OAuthFlowRegistry] = None,
         reply_mode: ReplyMode = "combined",
+        *,
+        # Gets the bot's app-only SharePoint token, never with a client secret.
+        # Returns None when the app has no other credential.
+        get_sharepoint_token: Callable[[str, Optional[str]], Awaitable[Optional[TokenProtocol]]],
+        # The kind of credential get_sharepoint_token uses, for telemetry.
+        get_sharepoint_credential_kind: Optional[Callable[[], str]] = None,
     ) -> None:
         self.router = router
         self.id = id
@@ -91,6 +102,8 @@ class ActivityProcessor:
         self.token_provider = token_provider
         self.get_app_graph_token = get_app_graph_token
         self.get_agentic_graph_token = get_agentic_graph_token
+        self.get_sharepoint_token = get_sharepoint_token
+        self.get_sharepoint_credential_kind = get_sharepoint_credential_kind
         self.api_client_settings = api_client_settings
         self.cloud = cloud
         self.graph_base_url_root = graph_base_url_root
@@ -165,12 +178,14 @@ class ActivityProcessor:
         # Resolved at fetch time rather than eagerly, so a turn that never touches files pays nothing for it.
         #
         # An Agentic User reads as itself. An app-only token sees what the app may read tenant-wide, a different set
-        # from what was shared with the agent, so it would 403 on exactly the files the agent was given.
+        # from what was shared with the agent, so it would 403 on exactly the files the agent was given. Without its
+        # agentic app ID and agentic user ID it gets no token, never the app's. Any other turn gets no Graph credential.
+        agentic_user_turn = is_agentic_user_turn(activity.recipient)
         files_credential = select_files_credential(
-            agentic_identity=activity.recipient.agentic_identity,
+            recipient=activity.recipient,
+            agentic_user_turn=agentic_user_turn,
             graph_base_url_root=self.graph_base_url_root,
-            get_app_graph_token=lambda: self.get_app_graph_token(tenant_id),
-            get_agentic_graph_token=lambda identity: self.get_agentic_graph_token(identity, tenant_id),
+            get_agentic_graph_token=lambda recipient: self.get_agentic_graph_token(recipient, tenant_id),
         )
 
         # Inline images are read with the turn's Bot API token, not Graph.
@@ -178,6 +193,16 @@ class ActivityProcessor:
             agentic_identity=activity.recipient.agentic_identity,
             service_url=activity.service_url,
             get_token=lambda: api_client.http.token,
+        )
+
+        # On a Teams turn other than an agentic one, a personal file's download URL is sent the bot's SharePoint token.
+        files_sharepoint_credential = select_sharepoint_credential(
+            channel_id=activity.channel_id,
+            recipient=activity.recipient,
+            agentic_user_turn=agentic_user_turn,
+            tenant_id=tenant_id,
+            get_sharepoint_token=lambda scope, tenant: self.get_sharepoint_token(scope, tenant),
+            credential_kind=self.get_sharepoint_credential_kind() if self.get_sharepoint_credential_kind else None,
         )
 
         activityCtx = ActivityContext(
@@ -195,6 +220,7 @@ class ActivityProcessor:
             files_credential=files_credential,
             files_bot_api_credential=files_bot_api_credential,
             reply_mode=self.reply_mode,
+            files_sharepoint_credential=files_sharepoint_credential,
         )
 
         async def handle_sent(event: ActivitySentEvent) -> None:

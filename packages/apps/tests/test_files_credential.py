@@ -9,8 +9,13 @@ from typing import Optional
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from microsoft_teams.api import AgenticIdentity
-from microsoft_teams.apps.files_credential import select_files_credential, select_inline_image_credential
+from microsoft_teams.api import Account, AgenticIdentity
+from microsoft_teams.apps.files_credential import (
+    is_agentic_user_turn,
+    select_files_credential,
+    select_inline_image_credential,
+    select_sharepoint_credential,
+)
 
 
 class FakeToken:
@@ -30,96 +35,305 @@ AGENTIC = AgenticIdentity(
     tenant_id="tenant-1",
 )
 
+AGENTIC_USER = Account(
+    id="bot-1",
+    agentic_app_blueprint_id="blueprint-1",
+    agentic_app_id="agentic-app-1",
+    agentic_user_id="agentic-user-1",
+    tenant_id="tenant-1",
+)
+
 
 def _selector(
     *,
-    agentic_identity: Optional[AgenticIdentity] = None,
-    app_token: Optional[FakeToken] = None,
+    recipient: Optional[Account] = None,
+    agentic_user_turn: bool = False,
     agentic_token: Optional[FakeToken] = None,
     base_url_root: Optional[str] = None,
 ):
-    get_app = AsyncMock(return_value=app_token)
     get_agentic = AsyncMock(return_value=agentic_token)
     credential = select_files_credential(
-        agentic_identity=agentic_identity,
+        recipient=recipient,
+        agentic_user_turn=agentic_user_turn,
         graph_base_url_root=base_url_root,
-        get_app_graph_token=get_app,
         get_agentic_graph_token=get_agentic,
     )
-    return credential, get_app, get_agentic
+    return credential, get_agentic
+
+
+class TestIsAgenticUserTurn:
+    @pytest.mark.parametrize(
+        ("recipient", "expected"),
+        [
+            pytest.param(Account(id="bot-1", role="agenticUser"), True, id="the role alone"),
+            pytest.param(Account(id="bot-1", role="AGENTICUSER"), True, id="the role in another letter case"),
+            pytest.param(Account(id="bot-1", agentic_user_id="agentic-user-1"), True, id="the user ID alone"),
+            pytest.param(Account(id="bot-1", role="agenticUser", agentic_user_id="agentic-user-1"), True, id="both"),
+            pytest.param(Account(id="bot-1"), False, id="neither"),
+            pytest.param(
+                Account(id="bot-1", role="agenticAppInstance", agentic_app_id="agentic-app-1"),
+                False,
+                id="an agent instance with no user",
+            ),
+            pytest.param(Account(id="bot-1", agentic_user_id=""), False, id="an empty user ID"),
+            pytest.param(None, False, id="no recipient"),
+        ],
+    )
+    def test_marks_a_turn_by_its_agentic_user_id_or_its_role(self, recipient: Optional[Account], expected: bool):
+        assert is_agentic_user_turn(recipient) is expected
 
 
 class TestSelectFilesCredential:
     @pytest.mark.asyncio
-    async def test_reads_as_the_app_when_there_is_no_agentic_identity(self):
-        credential, _, _ = _selector(app_token=FakeToken("app-token"), agentic_token=FakeToken("agentic-token"))
+    async def test_builds_none_on_a_bot_turn(self):
+        # A bot reads a file from its download URL, so it needs no Graph credential.
+        credential, get_agentic = _selector(
+            recipient=Account(id="bot-1"), agentic_token=FakeToken("agentic-token"), base_url_root="https://graph"
+        )
 
-        assert credential.actor == "app"
-        assert await credential.token() == "app-token"
+        assert credential is None
+        get_agentic.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_reads_as_the_agentic_user_when_an_agentic_identity_is_present(self):
+    async def test_reads_as_the_agentic_user_for_an_agentic_user(self):
         # Every other file test supplies a credential directly, so they would all pass even if this branch were
         # inverted, and the failure would look like a consent problem rather than a wrong-identity one.
-        credential, _, _ = _selector(
-            agentic_identity=AGENTIC,
-            app_token=FakeToken("app-token"),
+        credential, _ = _selector(
+            recipient=AGENTIC_USER,
+            agentic_user_turn=True,
             agentic_token=FakeToken("agentic-token"),
         )
 
+        assert credential is not None
         assert credential.actor == "agentic_user"
         assert await credential.token() == "agentic-token"
 
     @pytest.mark.asyncio
-    async def test_never_falls_back_to_the_app_token_for_an_agentic_identity(self):
-        # An app token sees a different set than what was shared with the agent, so a silent fallback would 403 on
-        # exactly the agent's own files.
-        credential, get_app, _ = _selector(agentic_identity=AGENTIC, app_token=FakeToken("app-token"))
+    async def test_reads_as_the_agentic_user_without_a_blueprint_id(self):
+        recipient = Account(id="bot-1", agentic_app_id="agentic-app-1", agentic_user_id="agentic-user-1")
+        credential, get_agentic = _selector(
+            recipient=recipient,
+            agentic_user_turn=True,
+            agentic_token=FakeToken("agentic-token"),
+        )
 
-        assert await credential.token() is None
-        get_app.assert_not_awaited()
+        assert credential is not None
+        assert credential.actor == "agentic_user"
+        assert await credential.token() == "agentic-token"
+        get_agentic.assert_awaited_once_with(recipient)
+
+    @pytest.mark.parametrize(
+        "recipient",
+        [
+            pytest.param(
+                Account(id="bot-1", agentic_app_blueprint_id="blueprint-1", agentic_app_id="agentic-app-1"),
+                id="an agent instance with no user",
+            ),
+            pytest.param(Account(id="bot-1", agentic_app_blueprint_id="blueprint-1"), id="a blueprint alone"),
+            pytest.param(
+                Account(id="bot-1", agentic_app_blueprint_id="blueprint-1", agentic_app_id="", agentic_user_id=""),
+                id="empty IDs",
+            ),
+        ],
+    )
+    def test_builds_none_for_an_agentic_identity_that_is_not_an_agentic_user(self, recipient: Account):
+        # Neither token reads as this identity: it has no Graph token of its own, and the app's token sees a different
+        # set of files.
+        credential, get_agentic = _selector(recipient=recipient, agentic_token=FakeToken("agentic-token"))
+
+        assert credential is None
+        get_agentic.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_passes_the_agentic_identity_through_unchanged(self):
-        credential, _, get_agentic = _selector(agentic_identity=AGENTIC, agentic_token=FakeToken("agentic-token"))
+    @pytest.mark.parametrize(
+        ("recipient", "missing"),
+        [
+            pytest.param(
+                Account(id="bot-1", agentic_user_id="agentic-user-1"),
+                "agentic app ID",
+                id="no agentic app ID",
+            ),
+            pytest.param(
+                Account(id="bot-1", role="agenticUser", agentic_app_id="agentic-app-1"),
+                "agentic user ID",
+                id="the role alone, with no agentic user ID",
+            ),
+            pytest.param(
+                Account(id="bot-1", role="agenticUser", agentic_app_blueprint_id="blueprint-1"),
+                "agentic app ID or agentic user ID",
+                id="the role alone, with neither ID",
+            ),
+        ],
+    )
+    async def test_gives_an_agentic_users_turn_without_its_ids_a_credential_with_no_token(
+        self, recipient: Account, missing: str
+    ):
+        # Not `None`: with no credential the turn would be read as a bot turn, and the file fetched with the bot's own
+        # credential. An agentic user's credential that cannot resolve a token keeps it on the Graph route instead.
+        credential, get_agentic = _selector(
+            recipient=recipient,
+            agentic_user_turn=True,
+            agentic_token=FakeToken("agentic-token"),
+        )
 
+        assert credential is not None
+        assert credential.actor == "agentic_user"
+        with pytest.raises(RuntimeError, match=f"its recipient has no {missing}, so no token was requested"):
+            await credential.token()
+        get_agentic.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_reports_no_token_rather_than_raising_when_the_agentic_user_has_none(self):
+        # Surfaces downstream as a typed `no_graph_credential` failure before any HTTP call is made.
+        credential, _ = _selector(recipient=AGENTIC_USER, agentic_user_turn=True)
+
+        assert credential is not None
+        assert await credential.token() is None
+
+    @pytest.mark.asyncio
+    async def test_passes_the_recipient_through_unchanged(self):
+        credential, get_agentic = _selector(
+            recipient=AGENTIC_USER,
+            agentic_user_turn=True,
+            agentic_token=FakeToken("agentic-token"),
+        )
+
+        assert credential is not None
         await credential.token()
 
-        get_agentic.assert_awaited_once_with(AGENTIC)
+        get_agentic.assert_awaited_once_with(AGENTIC_USER)
 
     @pytest.mark.asyncio
-    async def test_carries_the_graph_host_root_for_both_actors(self):
+    @pytest.mark.parametrize("base_url_root", ["https://graph.microsoft.us", None])
+    async def test_carries_the_graph_host_root(self, base_url_root: Optional[str]):
         # Keeping the token and its destination on one object removes the failure mode where a new code path wires one
         # through and forgets the other.
-        app_credential, _, _ = _selector(base_url_root="https://graph.microsoft.us")
-        agentic_credential, _, _ = _selector(agentic_identity=AGENTIC, base_url_root="https://graph.microsoft.us")
+        credential, _ = _selector(recipient=AGENTIC_USER, agentic_user_turn=True, base_url_root=base_url_root)
 
-        assert app_credential.base_url_root == "https://graph.microsoft.us"
-        assert agentic_credential.base_url_root == "https://graph.microsoft.us"
-
-    @pytest.mark.asyncio
-    async def test_leaves_the_host_root_unset_when_the_cloud_supplies_none(self):
-        credential, _, _ = _selector(app_token=FakeToken("app-token"))
-
-        assert credential.base_url_root is None
+        assert credential is not None
+        assert credential.base_url_root == base_url_root
 
     @pytest.mark.asyncio
     async def test_acquires_no_token_until_one_is_asked_for(self):
         # A turn that never touches files should never pay for a token.
-        _, get_app, get_agentic = _selector(app_token=FakeToken("app-token"))
-        _, get_app2, get_agentic2 = _selector(agentic_identity=AGENTIC, agentic_token=FakeToken("agentic-token"))
+        _, get_agentic = _selector(
+            recipient=AGENTIC_USER,
+            agentic_user_turn=True,
+            agentic_token=FakeToken("agentic-token"),
+        )
 
-        get_app.assert_not_awaited()
         get_agentic.assert_not_awaited()
-        get_app2.assert_not_awaited()
-        get_agentic2.assert_not_awaited()
+
+
+class TestSelectSharePointCredential:
+    SCOPE = "https://contoso.sharepoint.com/.default"
+
+    def test_builds_none_on_an_agentic_users_turn_so_the_bots_token_is_never_sent(self):
+        get_sharepoint_token = AsyncMock(return_value=FakeToken("sp-token"))
+
+        credential = select_sharepoint_credential(
+            channel_id="msteams",
+            recipient=AGENTIC_USER,
+            agentic_user_turn=True,
+            tenant_id="tenant-1",
+            get_sharepoint_token=get_sharepoint_token,
+        )
+
+        assert credential is None
+        get_sharepoint_token.assert_not_awaited()
+
+    def test_builds_none_on_an_agentic_users_turn_whose_recipient_has_no_agentic_ids(self):
+        get_sharepoint_token = AsyncMock(return_value=FakeToken("sp-token"))
+
+        credential = select_sharepoint_credential(
+            channel_id="msteams",
+            recipient=Account(id="bot-1", role="agenticUser"),
+            agentic_user_turn=True,
+            tenant_id="tenant-1",
+            get_sharepoint_token=get_sharepoint_token,
+        )
+
+        assert credential is None
+        get_sharepoint_token.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        "ids",
+        [
+            pytest.param({"agentic_app_id": "agentic-app-1"}, id="agentic app ID only"),
+            pytest.param({"agentic_user_id": "agentic-user-1"}, id="agentic user ID only"),
+            pytest.param({"agentic_app_blueprint_id": "blueprint-1"}, id="blueprint ID only"),
+        ],
+    )
+    def test_builds_none_when_the_recipient_has_any_agentic_id_even_off_an_agentic_users_turn(self, ids: dict):
+        get_sharepoint_token = AsyncMock(return_value=FakeToken("sp-token"))
+
+        credential = select_sharepoint_credential(
+            channel_id="msteams",
+            recipient=Account(id="bot-1", **ids),
+            agentic_user_turn=False,
+            tenant_id="tenant-1",
+            get_sharepoint_token=get_sharepoint_token,
+        )
+
+        assert credential is None
+        get_sharepoint_token.assert_not_awaited()
+
+    @pytest.mark.parametrize("channel_id", ["webchat", "directline", "msteamsx", "", None])
+    def test_builds_none_off_teams_because_the_sender_controls_the_attachment(self, channel_id):
+        get_sharepoint_token = AsyncMock(return_value=FakeToken("sp-token"))
+
+        credential = select_sharepoint_credential(
+            channel_id=channel_id,
+            recipient=None,
+            agentic_user_turn=False,
+            tenant_id="tenant-1",
+            get_sharepoint_token=get_sharepoint_token,
+        )
+
+        assert credential is None
+        get_sharepoint_token.assert_not_awaited()
+
+    def test_builds_one_on_a_teams_sub_channel(self):
+        credential = select_sharepoint_credential(
+            channel_id="msteams:COPILOT",
+            recipient=None,
+            agentic_user_turn=False,
+            tenant_id="tenant-1",
+            get_sharepoint_token=AsyncMock(return_value=FakeToken("sp-token")),
+        )
+
+        assert credential is not None
 
     @pytest.mark.asyncio
-    async def test_reports_no_token_rather_than_raising_when_the_app_has_no_credentials(self):
-        # Surfaces downstream as a typed `no_graph_credential` failure before any HTTP call is made.
-        credential, _, _ = _selector()
+    async def test_carries_the_conversation_tenant_and_acquires_the_sharepoint_token_only_when_asked(self):
+        get_sharepoint_token = AsyncMock(return_value=FakeToken("sp-token"))
 
-        assert await credential.token() is None
+        credential = select_sharepoint_credential(
+            channel_id="msteams",
+            recipient=None,
+            agentic_user_turn=False,
+            tenant_id="tenant-42",
+            get_sharepoint_token=get_sharepoint_token,
+        )
+
+        assert credential is not None
+        assert credential.conversation_tenant_id == "tenant-42"
+        get_sharepoint_token.assert_not_awaited()
+        assert await credential.token(self.SCOPE, "file-tenant") == "sp-token"
+        get_sharepoint_token.assert_awaited_once_with(self.SCOPE, "file-tenant")
+
+    @pytest.mark.asyncio
+    async def test_reports_no_token_when_the_app_has_none(self):
+        credential = select_sharepoint_credential(
+            channel_id="msteams",
+            recipient=None,
+            agentic_user_turn=False,
+            tenant_id=None,
+            get_sharepoint_token=AsyncMock(return_value=None),
+        )
+
+        assert credential is not None
+        assert await credential.token(self.SCOPE, "tenant-1") is None
 
 
 class TestSelectInlineImageCredential:

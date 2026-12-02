@@ -71,7 +71,7 @@ from ..diagnostics._constants import (
 from ..diagnostics._helpers import trace_oauth_operation
 from ..events import ActivitySentEvent
 from ..files import FilesAccessor
-from ..files.download import BotApiCredential, GraphCredential
+from ..files.download import BotApiCredential, GraphCredential, SharePointCredential
 from ..http_stream import HttpStream, StreamOptions, StreamReplyChain
 from ..oauth_connection import connection_lookup_key, normalize_connection_name
 from ..oauth_state import (
@@ -215,6 +215,7 @@ class ActivityContext(Generic[T]):
         files_credential: Optional[GraphCredential] = None,
         files_bot_api_credential: Optional[BotApiCredential] = None,
         reply_mode: ReplyMode = "combined",
+        files_sharepoint_credential: Optional[SharePointCredential] = None,
     ):
         self.activity = activity
         self.app_id = app_id
@@ -241,6 +242,7 @@ class ActivityContext(Generic[T]):
         self._files: Optional[FilesAccessor] = None
         self._files_credential = files_credential
         self._files_bot_api_credential = files_bot_api_credential
+        self._files_sharepoint_credential = files_sharepoint_credential
 
         self._next_handler: Optional[Callable[[], Awaitable[None]]] = None
 
@@ -279,12 +281,13 @@ class ActivityContext(Generic[T]):
         if self._files is None:
             # Reuse the API client's underlying connection pool rather than building a new one per download. The raw
             # `httpx2.AsyncClient` is used deliberately: the SDK wrapper injects the bot's `Authorization` header per
-            # request, and a download URL carries its own `tempauth` credential that a bearer token can displace.
+            # request, and a download URL must be sent only the token chosen for it, or none.
             self._files = FilesAccessor(
                 self.activity,
                 self.api.http.http,
                 self._files_credential,
                 self._files_bot_api_credential,
+                self._files_sharepoint_credential,
             )
         return self._files
 

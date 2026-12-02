@@ -1961,6 +1961,7 @@ class TestSignInFailureMiddlewareChain:
             get_agentic_graph_token=AsyncMock(return_value=None),
             api_client_settings=None,
             cloud=PUBLIC,
+            get_sharepoint_token=AsyncMock(return_value=None),
         )
 
     @staticmethod

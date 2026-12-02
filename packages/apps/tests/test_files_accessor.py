@@ -6,6 +6,7 @@ Licensed under the MIT License.
 # pyright: basic
 
 from typing import List, Optional
+from unittest.mock import AsyncMock
 
 import httpx2
 import pytest
@@ -17,10 +18,13 @@ from microsoft_teams.api import (
     MessageActivity,
 )
 from microsoft_teams.api.activities.typing import TypingActivity
-from microsoft_teams.apps.files import FilesAccessor, download
-from microsoft_teams.apps.files.download import GraphCredential
-from microsoft_teams.apps.files.errors import FileUrlExpiredError
+from microsoft_teams.apps.files import FilesAccessor, IncomingFile, download
+from microsoft_teams.apps.files.download import GraphCredential, SharePointCredential
+from microsoft_teams.apps.files.errors import FileSharePointTokenError, FileUrlExpiredError
 from microsoft_teams.apps.files.graph_share import encode_sharing_url
+
+# A JWT-shaped token for SharePoint. Only its `aud` claim is read.
+SP_TOKEN = "e30.eyJhdWQiOiAiMDAwMDAwMDMtMDAwMC0wZmYxLWNlMDAtMDAwMDAwMDAwMDAwIn0.sig"
 
 
 def _activity_with(attachments: List[Attachment], conversation_type: Optional[str] = "personal") -> MessageActivity:
@@ -198,6 +202,38 @@ async def test_threads_the_shared_client_into_every_mapped_file() -> None:
     assert downloaded.text() == "shared"
 
 
+async def test_threads_the_attachment_tenant_and_the_sharepoint_credential_through_to_the_request() -> None:
+    requests: List[httpx2.Request] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return httpx2.Response(200, content=b"threaded", headers={"content-type": "text/plain"})
+
+    shared = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+    token = AsyncMock(return_value=SP_TOKEN)
+    attachment = Attachment(
+        content_type=FILE_DOWNLOAD_INFO_CONTENT_TYPE,
+        name="report.pdf",
+        content={
+            "downloadUrl": "https://contoso.sharepoint.com/personal/a/_layouts/15/download.aspx?UniqueId=1",
+            "tenantId": "file-tenant",
+        },
+    )
+    credential = SharePointCredential(token=token, conversation_tenant_id="conversation-tenant")
+
+    try:
+        file = await FilesAccessor(_activity_with([attachment]), shared, sharepoint_credential=credential).first()
+        assert file is not None
+        downloaded = await file.download()
+    finally:
+        await shared.aclose()
+
+    assert downloaded.text() == "threaded"
+    token.assert_awaited_once_with("https://contoso.sharepoint.com/.default", "file-tenant")
+    assert len(requests) == 1
+    assert requests[0].headers.get("Authorization") == f"Bearer {SP_TOKEN}"
+
+
 async def test_falls_back_to_a_private_client_when_none_is_injected() -> None:
     """Omitting the client must still download, through a private client the download path creates and then closes."""
     created: List[httpx2.AsyncClient] = []
@@ -214,7 +250,7 @@ async def test_falls_back_to_a_private_client_when_none_is_injected() -> None:
     attachment = Attachment(
         content_type=FILE_DOWNLOAD_INFO_CONTENT_TYPE,
         name="notes.txt",
-        content={"downloadUrl": "https://download.example/notes.txt"},
+        content={"downloadUrl": "https://download.example/notes.txt?tempauth=abc"},
     )
 
     with pytest.MonkeyPatch.context() as monkeypatch:
@@ -251,7 +287,7 @@ async def test_closes_a_private_client_even_when_the_download_fails() -> None:
     attachment = Attachment(
         content_type=FILE_DOWNLOAD_INFO_CONTENT_TYPE,
         name="notes.txt",
-        content={"downloadUrl": "https://download.example/notes.txt"},
+        content={"downloadUrl": "https://download.example/notes.txt?tempauth=abc"},
     )
 
     with pytest.MonkeyPatch.context() as monkeypatch:
@@ -267,8 +303,8 @@ async def test_closes_a_private_client_even_when_the_download_fails() -> None:
 
 async def test_does_not_forward_the_shared_clients_authorization_header() -> None:
     """
-    The shared client carries the bot's default headers. The download URL embeds its own `tempauth` credential and
-    points at third-party storage, so the bot's `Authorization` must never ride along.
+    The shared client carries the bot's default headers, and its `Authorization` is for the Bot API, so it must never
+    reach file storage.
     """
     seen: List[Optional[str]] = []
 
@@ -399,3 +435,40 @@ class TestAdditivity:
 
         assert file.name == "notes.txt"
         assert file.content_url is None
+
+
+@pytest.mark.parametrize(
+    "recipient,reason",
+    [
+        pytest.param(Account(id="bot-id"), "no_credential", id="a bot turn"),
+        pytest.param(Account(id="bot-id", agentic_app_id="agentic-app-id"), "agentic_identity", id="an agentic turn"),
+    ],
+)
+async def test_built_directly_without_a_sharepoint_credential_says_why_from_the_turn(recipient, reason) -> None:
+    attachment = Attachment(
+        content_type=FILE_DOWNLOAD_INFO_CONTENT_TYPE,
+        name="report.pdf",
+        content={"downloadUrl": "https://contoso.sharepoint.com/report.pdf"},
+    )
+    activity = _activity_with([attachment])
+    activity.recipient = recipient
+    [file] = await FilesAccessor(activity).list()
+
+    with pytest.raises(FileSharePointTokenError) as err:
+        await file.download()
+
+    assert err.value.reason == reason
+
+
+async def test_an_incoming_file_built_directly_without_a_credential_on_a_bot_turn_has_no_credential() -> None:
+    file = IncomingFile(
+        name="report.pdf",
+        scope="personal",
+        source="botActivity",
+        download_url="https://contoso.sharepoint.com/report.pdf",
+    )
+
+    with pytest.raises(FileSharePointTokenError) as err:
+        await file.download()
+
+    assert err.value.reason == "no_credential"
