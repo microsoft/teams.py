@@ -10,6 +10,7 @@ import pickle
 from typing import Callable, Optional
 
 import pytest
+from microsoft_teams.apps.files.download import _sharepoint_token_error
 from microsoft_teams.apps.files.errors import (
     FileAccessError,
     FileCredentialError,
@@ -22,7 +23,6 @@ from microsoft_teams.apps.files.errors import (
     FileUrlExpiredError,
     InlineImageAccessError,
     InlineImageTransformationError,
-    _sharepoint_token_error,
 )
 
 

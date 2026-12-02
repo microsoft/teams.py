@@ -49,16 +49,36 @@ from .errors import (
     FileDownloadError,
     FileDownloadReason,
     FileScopeNotSupportedError,
+    FileSharePointTokenError,
     FileSharePointTokenReason,
     FileUrlExpiredError,
     InlineImageAccessError,
     InlineImageTransformationError,
-    _sharepoint_token_error,
 )
 from .graph_share import build_drive_item_content_url
 from .types import AttachmentStyle
 
 logger = logging.getLogger(__name__)
+
+
+def _sharepoint_token_error(
+    reason: FileSharePointTokenReason, detail: Optional[str] = None
+) -> FileSharePointTokenError:
+    """
+    Build a `FileSharePointTokenError` whose message says more than its reason's default: for `unexpected_activity`,
+    what was unexpected, and for `no_credential`, why there's no credential. Kept private so the constructor stays
+    `FileSharePointTokenError(reason)`.
+
+    Never the URL, the tenant or a token, for the same reason as `_sharepoint_token_message` in `errors.py`.
+    """
+    error = FileSharePointTokenError(reason)
+    if detail:
+        prefix = (
+            "cannot download file: unexpected activity" if reason == "unexpected_activity" else "cannot download file"
+        )
+        error.args = (f"{prefix}: {detail}",)
+    return error
+
 
 # How much of an error body to keep. Enough for a Graph error envelope, small enough to never matter.
 _ERROR_BODY_LIMIT = 2048

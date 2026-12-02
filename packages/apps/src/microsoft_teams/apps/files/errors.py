@@ -438,25 +438,6 @@ def _sharepoint_token_message(reason: FileSharePointTokenReason) -> str:
     assert_never(reason)
 
 
-def _sharepoint_token_error(
-    reason: FileSharePointTokenReason, detail: Optional[str] = None
-) -> FileSharePointTokenError:
-    """
-    Build a `FileSharePointTokenError` whose message says more than its reason's default: for `unexpected_activity`,
-    what was unexpected, and for `no_credential`, why there's no credential. Kept private so the constructor stays
-    `FileSharePointTokenError(reason)`.
-
-    Never the URL, the tenant or a token, for the same reason as `_sharepoint_token_message`.
-    """
-    error = FileSharePointTokenError(reason)
-    if detail:
-        prefix = (
-            "cannot download file: unexpected activity" if reason == "unexpected_activity" else "cannot download file"
-        )
-        error.args = (f"{prefix}: {detail}",)
-    return error
-
-
 def _download_message(
     reason: FileDownloadReason,
     status: int,
