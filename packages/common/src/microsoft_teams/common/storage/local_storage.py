@@ -44,6 +44,19 @@ class LocalStorage(Storage[str, V]):
         data: Optional[Dict[str, V]] = None,
         options: Optional[LocalStorageOptions] = None,
     ):
+        """
+        Create a key-value store, optionally seeded with ``data``.
+
+        Args:
+            data: Initial entries. Their order is treated as least to most recently used.
+            options: ``options.max`` caps the number of entries. ``None`` or ``0`` means no limit.
+                When ``data`` has more entries than ``max``, the least recently used ones (the
+                first in ``data``) are dropped so the store starts within the limit. ``set()``
+                with a new key evicts least recently used entries to make room.
+
+        Raises:
+            ValueError: If ``options.max`` is negative.
+        """
         self._store = OrderedDict(data or {})
         self._options = options or LocalStorageOptions()
         if self._options.max is not None and self._options.max < 0:
