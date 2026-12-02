@@ -10,7 +10,14 @@ from microsoft_teams.api import Account, AgenticIdentity, TokenProtocol
 from microsoft_teams.common.http.client_token import Token, resolve_token
 
 from .diagnostics._constants import APP_AUTH_CREDENTIAL_KINDS
-from .files.download import BotApiCredential, GraphCredential, SharePointCredential, is_agentic_turn, is_teams_turn
+from .files.download import (
+    BotApiCredential,
+    GraphCredential,
+    SharePointCredential,
+    UnexpectedActivityError,
+    is_agentic_turn,
+    is_teams_turn,
+)
 from .files.errors import FileActor
 
 
@@ -66,7 +73,8 @@ def select_files_credential(
     token: an app-only token sees what the app may read tenant-wide, a different set from what was shared with the
     agentic user, so it would 403 on exactly the files the agentic user was given. Its token is requested with the
     recipient's agentic app ID and agentic user ID. When either is missing, no token is requested, and reading a file
-    fails with `FileCredentialError` naming the missing IDs before any request is made.
+    fails before any request is made, with a `FileCredentialError` that says it's an unexpected activity and names the
+    missing IDs.
 
     Any other turn gets no Graph credential: a bot's or an agentic app instance's turn reads a file from its
     `download_url`, and the app's Graph token would read as a different identity.
@@ -82,15 +90,12 @@ def select_files_credential(
     if agentic_user_turn:
         missing = _missing_agentic_user_ids(recipient)
         if missing or recipient is None:
-            reason = (
-                "the activity is an agentic user's turn but its recipient has no "
-                f"{' or '.join(missing)}, so no token was requested"
-            )
+            detail = f"agentic user recipient has no {' or '.join(missing)}"
 
             # Still the agentic user's credential, not `None`: without one, the turn would be read as a bot turn and
             # the file fetched another way. This keeps it on the Graph route, which fails before any request.
             async def no_token() -> Optional[str]:
-                raise RuntimeError(reason)
+                raise UnexpectedActivityError(detail)
 
             return _as("agentic_user", no_token)
 

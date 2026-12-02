@@ -145,6 +145,14 @@ class GraphCredential:
     """Graph host root, e.g. `https://graph.microsoft.com`. The API version is appended at the point of use."""
 
 
+class UnexpectedActivityError(Exception):
+    """
+    Raised by `GraphCredential.token` when the activity isn't one Teams sends, so no token was requested. The message
+    says how. Reading a file then raises a `FileCredentialError` that says so, instead of the guidance for missing
+    permissions. Internal.
+    """
+
+
 @dataclass
 class BotApiCredential:
     """
@@ -720,7 +728,12 @@ async def _open_graph_file_stream(
     an ordinary authenticated Graph call and fails without a bearer token.
     """
     actor = credential.actor if credential else None
-    token, token_failure = await _try_resolve_token(credential)
+    token, token_failure, unexpected_activity = await _try_resolve_token(credential)
+
+    if unexpected_activity:
+        error = FileCredentialError(actor, token_failure)
+        error.args = (f"cannot fetch file bytes through Graph: unexpected activity: {token_failure}",)
+        raise error
 
     # Detectable before any HTTP call, so a missing consent names itself instead of arriving as an opaque Graph 401.
     if not token or _carries_no_graph_permissions(token):
@@ -911,23 +924,26 @@ def _truncate(text: str) -> Optional[str]:
     return collapsed[:_ERROR_BODY_LIMIT] + "..." if len(collapsed) > _ERROR_BODY_LIMIT else collapsed
 
 
-async def _try_resolve_token(credential: Optional[GraphCredential]) -> tuple[Optional[str], Optional[str]]:
+async def _try_resolve_token(
+    credential: Optional[GraphCredential],
+) -> tuple[Optional[str], Optional[str], bool]:
     """
-    Resolve a Graph token without raising, returning the token and, when acquisition threw, the reason it did.
+    Resolve a Graph token without raising, returning the token, the reason acquisition raised when it did, and whether
+    that was because the activity isn't one Teams sends.
 
     On the expiry path the caller already holds a more precise error, so an acquisition failure must leave it intact
     rather than surfacing as an unrelated exception. The reason is returned rather than only logged because an
     acquisition that threw is not the same as an identity with no permissions, and the guidance differs.
     """
     if credential is None:
-        return None, None
+        return None, None, False
 
     try:
-        return await credential.token(), None
+        return await credential.token(), None, False
     except Exception as err:  # noqa: BLE001 - any acquisition failure degrades to "no token", by design
         failure = str(err)
         logger.debug(f"could not acquire a Graph token: {failure}")
-        return None, failure
+        return None, failure, isinstance(err, UnexpectedActivityError)
 
 
 _NO_CREDENTIAL_PASSED = "no SharePoint credential was passed"
@@ -1013,7 +1029,7 @@ async def _try_resolve_sharepoint_token(
         if not token:
             span.set_attribute(APP_ATTRIBUTE_NAMES.auth_token_result, APP_AUTH_TOKEN_RESULTS.none)
             logger.debug("no SharePoint token was returned")
-            return None, "credential_failed", None, None
+            return None, "credential_failed", RuntimeError("the token request returned no token"), None
 
         # The scope comes from the URL, and Entra also issues tokens for hosts that aren't SharePoint, such as Graph.
         # Checking the token's audience rather than the host covers every SharePoint and OneDrive host, including ones

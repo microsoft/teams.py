@@ -88,8 +88,8 @@ Why a file download had no SharePoint token. See `FileSharePointTokenError`.
 - `no_credential`: there's no credential to get the token with. Either the bot has no certificate, federated identity
   credential or managed identity (SharePoint doesn't accept tokens issued for a client secret), or no SharePoint
   credential was passed, as with an `IncomingFile` built by hand.
-- `credential_failed`: the token request failed or returned no token. The failure, when there was one, is the
-  error's `__cause__`. Common causes include, but aren't limited to: the app has no service principal in the
+- `credential_failed`: the token request failed or returned no token. The failure is the
+  error's `__cause__`. Common causes, though not the only ones: the bot's app has no service principal in the
   file's tenant, or its certificate, federated identity credential or managed identity is missing, expired or doesn't
   match.
 - `client_secret_token`: the `token` function returned a token issued for a client secret. SharePoint doesn't support

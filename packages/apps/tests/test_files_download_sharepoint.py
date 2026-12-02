@@ -481,15 +481,6 @@ class TestAUrlThatIsntPreAuthorizedWithNoToken:
                 id="the token request fails",
             ),
             pytest.param(
-                lambda failure: SharePointCredential(token=AsyncMock(return_value=None)),
-                "file-tenant",
-                {},
-                "credential_failed",
-                "cannot download file: couldn't get a SharePoint token; see __cause__",
-                False,
-                id="the token request returns nothing",
-            ),
-            pytest.param(
                 lambda failure: SharePointCredential(token=AsyncMock(side_effect=ClientSecretSharePointTokenError())),
                 "file-tenant",
                 {},
@@ -548,6 +539,23 @@ class TestAUrlThatIsntPreAuthorizedWithNoToken:
         attributes = _download_span(tracer).attributes
         assert attributes["files.download.no_token_reason"] == reason
         assert (attributes["files.download.token"], attributes["files.download.stopped"]) == ("not_sent", True)
+
+    @pytest.mark.parametrize("value", [None, ""])
+    async def test_is_stopped_with_a_cause_when_the_token_request_returns_nothing(self, value: Optional[str]):
+        rec = _Recorder()
+
+        with pytest.raises(FileSharePointTokenError) as err:
+            async with open_file_stream(
+                _target("file-tenant"),
+                client=rec.client,
+                sharepoint_credential=SharePointCredential(token=AsyncMock(return_value=value)),
+            ):
+                pass
+
+        assert err.value.reason == "credential_failed"
+        assert str(err.value) == "cannot download file: couldn't get a SharePoint token; see __cause__"
+        assert str(err.value.__cause__) == "the token request returned no token"
+        assert rec.calls == []
 
     async def test_is_stopped_without_a_request_when_the_url_cant_be_parsed(self):
         rec = _Recorder()

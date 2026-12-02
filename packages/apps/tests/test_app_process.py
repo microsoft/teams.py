@@ -1503,11 +1503,9 @@ class TestActivityProcessor:
     @pytest.mark.parametrize(
         ("without", "missing"),
         [
-            pytest.param(("agenticAppId",), "no agentic app ID, so", id="no agentic app ID"),
-            pytest.param(("agenticUserId",), "no agentic user ID, so", id="no agentic user ID"),
-            pytest.param(
-                ("agenticAppId", "agenticUserId"), "no agentic app ID or agentic user ID, so", id="neither ID"
-            ),
+            pytest.param(("agenticAppId",), "agentic app ID", id="no agentic app ID"),
+            pytest.param(("agenticUserId",), "agentic user ID", id="no agentic user ID"),
+            pytest.param(("agenticAppId", "agenticUserId"), "agentic app ID or agentic user ID", id="neither ID"),
         ],
     )
     async def test_build_context_reads_no_file_on_an_agentic_users_turn_missing_its_ids(
@@ -1535,9 +1533,12 @@ class TestActivityProcessor:
             files = await context.files.list()
 
             assert len(files) == 1
-            with pytest.raises(FileCredentialError, match=missing) as raised:
+            with pytest.raises(FileCredentialError) as raised:
                 await files[0].download()
 
+        assert str(raised.value) == (
+            f"cannot fetch file bytes through Graph: unexpected activity: agentic user recipient has no {missing}"
+        )
         assert raised.value.actor == "agentic_user"
         assert requested == []
         activity_processor.get_app_graph_token.assert_not_awaited()
@@ -1816,7 +1817,7 @@ class TestActivityProcessor:
 
             assert context.files._sharepoint_credential is None
             assert len(files) == 1
-            with pytest.raises(FileCredentialError, match="no agentic app ID, so"):
+            with pytest.raises(FileCredentialError, match="agentic user recipient has no agentic app ID$"):
                 await files[0].download()
 
         assert requested == []

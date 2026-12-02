@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from microsoft_teams.api import Account, AgenticIdentity
+from microsoft_teams.apps.files.download import UnexpectedActivityError
 from microsoft_teams.apps.files_credential import (
     is_agentic_user_turn,
     select_files_credential,
@@ -178,7 +179,7 @@ class TestSelectFilesCredential:
 
         assert credential is not None
         assert credential.actor == "agentic_user"
-        with pytest.raises(RuntimeError, match=f"its recipient has no {missing}, so no token was requested"):
+        with pytest.raises(UnexpectedActivityError, match=f"^agentic user recipient has no {missing}$"):
             await credential.token()
         get_agentic.assert_not_awaited()
 
