@@ -190,6 +190,7 @@ class App(ActivityHandlerMixin):
             reply_mode=self.options.reply_mode,
             get_sharepoint_token=self._token_manager.get_sharepoint_token,
             get_sharepoint_credential_kind=lambda: self._token_manager.sharepoint_credential_kind,
+            get_agentic_sharepoint_token=self._token_manager.get_agentic_app_token,
         )
         self.event_manager = EventManager(self._events)
         self.activity_processor.event_manager = self.event_manager
@@ -683,30 +684,15 @@ class App(ActivityHandlerMixin):
             return TokenCredentials(client_id=client_id, tenant_id=tenant_id, token=token)
 
         if client_id:
-            if managed_identity_client_id == "system":
-                logger.debug("Using Federated Identity Credentials with system-assigned managed identity")
-                return FederatedIdentityCredentials(
-                    client_id=client_id,
-                    managed_identity_type="system",
-                    managed_identity_client_id=None,
-                    tenant_id=tenant_id,
+            credentials = _managed_identity_credentials(client_id, tenant_id, managed_identity_client_id)
+            if isinstance(credentials, FederatedIdentityCredentials):
+                logger.debug(
+                    "Using Federated Identity Credentials with "
+                    f"{credentials.managed_identity_type}-assigned managed identity"
                 )
-
-            if managed_identity_client_id and managed_identity_client_id != client_id:
-                logger.debug("Using Federated Identity Credentials with user-assigned managed identity")
-                return FederatedIdentityCredentials(
-                    client_id=client_id,
-                    managed_identity_type="user",
-                    managed_identity_client_id=managed_identity_client_id,
-                    tenant_id=tenant_id,
-                )
-
-            logger.debug("Using user-assigned managed identity (direct)")
-            mi_client_id = managed_identity_client_id or client_id
-            return ManagedIdentityCredentials(
-                client_id=mi_client_id,
-                tenant_id=tenant_id,
-            )
+            else:
+                logger.debug("Using user-assigned managed identity (direct)")
+            return credentials
 
         return None
 

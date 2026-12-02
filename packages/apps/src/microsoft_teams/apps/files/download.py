@@ -21,6 +21,7 @@ from microsoft_teams.common.http.client_token import Token, resolve_token
 from opentelemetry.trace import Span, SpanKind
 from opentelemetry.util.types import AttributeValue
 
+from ..auth._sharepoint import ClientSecretSharePointTokenError, is_sharepoint_scope
 from ..diagnostics._constants import (
     APP_ATTRIBUTE_NAMES,
     APP_AUTH_CREDENTIAL_KINDS,
@@ -47,13 +48,12 @@ from .errors import (
     FileCredentialError,
     FileDownloadError,
     FileDownloadReason,
-    FileError,
     FileScopeNotSupportedError,
-    FileSharePointTokenError,
     FileSharePointTokenReason,
     FileUrlExpiredError,
     InlineImageAccessError,
     InlineImageTransformationError,
+    _sharepoint_token_error,
 )
 from .graph_share import build_drive_item_content_url
 from .types import AttachmentStyle
@@ -153,10 +153,11 @@ class BotApiCredential:
 @dataclass
 class SharePointCredential:
     """
-    Supplies the bot's app-only SharePoint token for a personal file's `download_url`.
+    Supplies an app-only SharePoint token for a personal file's `download_url`: the bot's on a bot's turn, or the
+    agentic app instance's own on an agentic app instance's turn.
 
-    Built only for a turn without an agentic identity. Resolved at fetch time, so a turn that never downloads a file
-    never acquires one.
+    Never built for an agentic user's turn. Resolved at fetch time, so a turn that never downloads a file never acquires
+    one.
     """
 
     token: Callable[[str, str], Awaitable[Optional[str]]]
@@ -174,20 +175,6 @@ class SharePointCredential:
     The kind of credential the token comes from, as reported in telemetry. `none` means no token is ever
     available.
     """
-
-
-class ClientSecretSharePointTokenError(Exception):
-    """
-    Raised by `SharePointCredential.token` when the token it got was issued for a client secret. SharePoint doesn't
-    support these for file downloads, so the token isn't sent, and only a pre-authorized download URL is fetched.
-    Internal.
-    """
-
-    def __init__(self) -> None:
-        super().__init__(
-            "the SharePoint token was issued for a client secret, which SharePoint doesn't support for file downloads, "
-            "so it isn't sent"
-        )
 
 
 _SINGLE_DOT_SEGMENTS = frozenset({".", "%2e"})
@@ -282,14 +269,14 @@ def is_agentic_user_scope(scope: ConversationType) -> bool:
 
 def is_agentic_turn(recipient: Optional[Account]) -> bool:
     """
-    Whether the inbound activity is from an agentic identity: its recipient's role is `agenticUser` (in any letter
-    case), or it has an agentic app ID, agentic user ID or agentic app blueprint ID. Such a turn never uses the bot's
-    SharePoint token.
+    Whether the inbound activity's recipient is an agentic app instance or an agentic user: its role is
+    `agenticUser` or `agenticAppInstance` (in any letter case), or it has an agentic app ID, agentic user ID or
+    agentic app blueprint ID. Such a recipient never uses the bot's SharePoint token.
     """
     if recipient is None:
         return False
 
-    return (recipient.role or "").lower() == "agenticuser" or bool(
+    return (recipient.role or "").lower() in ("agenticuser", "agenticappinstance") or bool(
         recipient.agentic_app_id or recipient.agentic_user_id or recipient.agentic_app_blueprint_id
     )
 
@@ -326,12 +313,14 @@ async def open_file_stream(
     `credential` is the identity used to read the file through Graph. On an agentic user's turn the file is always read
     this way.
 
-    `sharepoint_credential` is used for a personal file's `download_url` on a bot turn. When absent, only a
-    pre-authorized download URL is fetched, without a token, and any other URL fails without a request. Every agentic
-    turn has none, so the bot's token is never sent on an agent's behalf.
+    `sharepoint_credential` is used for a personal file's `download_url` on a bot's or an agentic app instance's turn.
+    When absent, only a pre-authorized download URL is fetched, without a token, and any other URL fails without a
+    request. An agentic user's turn has none, and the bot's token is never sent for an agentic app instance or an
+    agentic user.
 
-    `agentic_turn` says the turn is from an agentic identity (see `is_agentic_turn`), so an error explains why there's
-    no SharePoint token. `teams_turn` says the turn is from Teams (see `is_teams_turn`), for the same reason.
+    `agentic_turn` says the recipient is an agentic app instance or an agentic user (see `is_agentic_turn`), and
+    `teams_turn` says the activity is from Teams (see `is_teams_turn`). They only change the error raised when there's
+    no `sharepoint_credential`.
     """
     # Inline images live on the Bot API, so neither file route nor its scope restriction applies.
     if target.attachment_style == "inlineImage":
@@ -486,17 +475,16 @@ async def _fetch_personal_file(
     teams_turn: bool,
 ) -> httpx2.Response:
     """
-    Fetch a personal file's `download_url`, with the bot's app-only SharePoint token when one can be acquired, and
-    record on `span` whether a token was sent and the response's status.
+    Fetch a personal file's `download_url`, with an app-only SharePoint token when one can be acquired (the bot's, or
+    an agentic app instance's own), and record on `span` whether a token was sent and the response's status.
 
     Without a token, only a pre-authorized URL is sent. Any other URL raises `FileSharePointTokenError` without a
-    request, because SharePoint would reject it, or `FileError` when the URL isn't on SharePoint or OneDrive or the
-    turn isn't from Teams. A
-    response whose status isn't a success raises `FileUrlExpiredError`, `FileAccessError` or `FileDownloadError`.
+    request, because SharePoint would reject it. A response whose status isn't a success raises `FileUrlExpiredError`,
+    `FileAccessError` or `FileDownloadError`.
 
     Returns the response, still streaming, only when it succeeded. The caller closes it.
     """
-    bearer, no_token_reason, failure = await _try_resolve_sharepoint_token(
+    bearer, no_token_reason, failure, detail = await _try_resolve_sharepoint_token(
         url, target, sharepoint_credential, agentic_turn=agentic_turn, teams_turn=teams_turn
     )
     credential_kind = sharepoint_credential.kind if sharepoint_credential else APP_AUTH_CREDENTIAL_KINDS.none
@@ -521,12 +509,7 @@ async def _fetch_personal_file(
         # Only a pre-authorized URL works without a token. SharePoint would reject any other with a 401 that doesn't say
         # why, so the request isn't sent and the error says why instead.
         record_files_download_request(attributes)
-        if no_token_reason == "not_sharepoint":
-            stop_error: FileError = FileError(_NOT_SHAREPOINT_MESSAGE)
-        elif no_token_reason == "not_teams":
-            stop_error = FileError(_NOT_TEAMS_MESSAGE)
-        else:
-            stop_error = FileSharePointTokenError(no_token_reason or "credential_failed")
+        stop_error = _sharepoint_token_error(no_token_reason or "credential_failed", detail)
         if failure is not None:
             raise stop_error from failure
         raise stop_error
@@ -927,24 +910,14 @@ async def _try_resolve_token(credential: Optional[GraphCredential]) -> tuple[Opt
         return None, failure
 
 
-_NoTokenReason = Union[FileSharePointTokenReason, Literal["not_sharepoint", "not_teams"]]
-"""
-Why a download had no SharePoint token. `not_sharepoint` means the download URL isn't on SharePoint or OneDrive, and
-`not_teams` means the turn isn't from Teams. Neither is a problem with the bot's credential, so they raise `FileError`
-rather than `FileSharePointTokenError`.
-"""
+_NO_CREDENTIAL_PASSED = "no SharePoint credential was passed"
+_DETAIL_OFF_TEAMS = "not from Teams"
+_DETAIL_OFF_SHAREPOINT = "the download URL isn't on SharePoint or OneDrive"
+_DETAIL_MISSING_TENANT = "no tenant ID"
+_DETAIL_NO_AGENTIC_APP_ID = "agentic recipient has no agentic app ID"
 
-_NOT_SHAREPOINT_MESSAGE = (
-    "cannot download file: the download URL isn't on SharePoint or OneDrive, so the bot's SharePoint token wasn't "
-    "sent, and only pre-authorized download URLs are fetched without one. No request was sent. Teams file attachments "
-    "are always on SharePoint or OneDrive, so check where this attachment came from."
-)
-
-_NOT_TEAMS_MESSAGE = (
-    "cannot download file: the turn isn't from Teams, so the bot's SharePoint token wasn't sent, and only "
-    "pre-authorized download URLs are fetched without one. No request was sent. On any other channel the sender "
-    "controls the attachment, so the bot's token could be sent to any SharePoint file the bot can read."
-)
+_SharePointTokenResult = tuple[Optional[str], Optional[FileSharePointTokenReason], Optional[Exception], Optional[str]]
+"""The token or None, the reason there's none, the failure when there was one, and the message detail."""
 
 
 async def _try_resolve_sharepoint_token(
@@ -954,10 +927,10 @@ async def _try_resolve_sharepoint_token(
     *,
     agentic_turn: bool,
     teams_turn: bool,
-) -> tuple[Optional[str], Optional[_NoTokenReason], Optional[Exception]]:
+) -> _SharePointTokenResult:
     """
-    Resolve the bot's app-only SharePoint token for a personal file's `download_url`, without raising. Returns the
-    token, or None, the reason there's none, and the failure when there was one.
+    Resolve the app-only SharePoint token for a personal file's `download_url`, without raising. Returns the
+    token, or None, the reason there's none, the failure when there was one, and a detail for the error message.
 
     The token is scoped to the URL's origin and acquired in the attachment's tenant, or the conversation's when the
     attachment has none. When no token can be acquired, for example because the bot has no service principal in that
@@ -965,18 +938,19 @@ async def _try_resolve_sharepoint_token(
     """
     if sharepoint_credential is None:
         if not teams_turn:
-            return None, "not_teams", None
-        return None, "agentic_identity" if agentic_turn else "no_credential", None
+            return None, "unexpected_activity", None, _DETAIL_OFF_TEAMS
+        if agentic_turn:
+            return None, "unexpected_activity", None, _DETAIL_NO_AGENTIC_APP_ID
+        return None, "no_credential", None, _NO_CREDENTIAL_PASSED
 
     if sharepoint_credential.kind == APP_AUTH_CREDENTIAL_KINDS.none:
-        return None, "no_credential", None
+        return None, "no_credential", None, None
 
     tenant_id = target.tenant_id or sharepoint_credential.conversation_tenant_id
 
     if not tenant_id:
         logger.debug("no tenantId on the file attachment or the conversation, so no SharePoint token was requested")
-        return None, "no_tenant", None
-
+        return None, "unexpected_activity", None, _DETAIL_MISSING_TENANT
     if not target.tenant_id:
         logger.debug(f"no tenantId on the file attachment; using the conversation tenant '{tenant_id}'")
 
@@ -1006,7 +980,7 @@ async def _try_resolve_sharepoint_token(
             # already.
             span.set_attribute(APP_ATTRIBUTE_NAMES.auth_token_result, APP_AUTH_TOKEN_RESULTS.none)
             logger.debug("the SharePoint token was issued for a client secret, so it isn't sent")
-            return None, "client_secret_token", None
+            return None, "client_secret_token", None, None
         except Exception as err:  # noqa: BLE001 - any acquisition failure degrades to "no token", by design
             span.set_attribute(APP_ATTRIBUTE_NAMES.auth_token_result, APP_AUTH_TOKEN_RESULTS.failed)
             error_code = entra_error_code_of(err)
@@ -1014,12 +988,12 @@ async def _try_resolve_sharepoint_token(
                 span.set_attribute(APP_ATTRIBUTE_NAMES.auth_error_code, error_code)
             record_exception(span, err)
             logger.debug(f"could not acquire a SharePoint token: {err}")
-            return None, "credential_failed", err
+            return None, "credential_failed", err, None
 
         if not token:
             span.set_attribute(APP_ATTRIBUTE_NAMES.auth_token_result, APP_AUTH_TOKEN_RESULTS.none)
             logger.debug("no SharePoint token was returned")
-            return None, "credential_failed", None
+            return None, "credential_failed", None, None
 
         # The scope comes from the URL, and Entra also issues tokens for hosts that aren't SharePoint, such as Graph.
         # Checking the token's audience rather than the host covers every SharePoint and OneDrive host, including ones
@@ -1030,36 +1004,30 @@ async def _try_resolve_sharepoint_token(
             unreadable = ValueError("the SharePoint token couldn't be read, so it couldn't be checked before sending")
             record_exception(span, unreadable)
             logger.debug("the SharePoint token couldn't be read, so it isn't sent")
-            return None, "credential_failed", unreadable
+            return None, "credential_failed", unreadable, None
         if not is_sharepoint:
             span.set_attribute(APP_ATTRIBUTE_NAMES.auth_token_result, APP_AUTH_TOKEN_RESULTS.none)
             logger.debug("the download URL isn't on SharePoint or OneDrive, so the token acquired for it isn't sent")
-            return None, "not_sharepoint", None
+            return None, "unexpected_activity", None, _DETAIL_OFF_SHAREPOINT
 
         span.set_attribute(APP_ATTRIBUTE_NAMES.auth_token_result, APP_AUTH_TOKEN_RESULTS.acquired)
         logger.debug(f"sending an app-only SharePoint token for '{scope}'")
-        return token, None, None
+        return token, None, None, None
 
 
-def _no_token_reason_attribute(reason: _NoTokenReason) -> str:
+def _no_token_reason_attribute(reason: FileSharePointTokenReason) -> str:
     """
     The `files.download.no_token_reason` value for a reason. Exhaustive, so a new reason fails type checking here
     rather than going unrecorded.
     """
     if reason == "no_credential":
         return APP_FILES_DOWNLOAD_NO_TOKEN_REASONS.no_credential
-    if reason == "agentic_identity":
-        return APP_FILES_DOWNLOAD_NO_TOKEN_REASONS.agentic_identity
     if reason == "credential_failed":
         return APP_FILES_DOWNLOAD_NO_TOKEN_REASONS.credential_failed
-    if reason == "no_tenant":
-        return APP_FILES_DOWNLOAD_NO_TOKEN_REASONS.no_tenant
     if reason == "client_secret_token":
         return APP_FILES_DOWNLOAD_NO_TOKEN_REASONS.client_secret_token
-    if reason == "not_sharepoint":
-        return APP_FILES_DOWNLOAD_NO_TOKEN_REASONS.not_sharepoint
-    if reason == "not_teams":
-        return APP_FILES_DOWNLOAD_NO_TOKEN_REASONS.not_teams
+    if reason == "unexpected_activity":
+        return APP_FILES_DOWNLOAD_NO_TOKEN_REASONS.unexpected_activity
     assert_never(reason)
 
 
@@ -1073,9 +1041,6 @@ def _is_sharepoint_token(token: str) -> Optional[bool]:
     such as `https://graph.microsoft.com`. Not verified, because this only decides whether to send the token, and
     SharePoint verifies it.
     """
-    # token_manager imports this module, so importing it at the top would be circular.
-    from ..token_manager import is_sharepoint_scope
-
     try:
         payload = token.split(".")[1]
         claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))

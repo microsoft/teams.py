@@ -7,7 +7,6 @@ import asyncio
 import logging
 from inspect import isawaitable
 from typing import Any, Callable, Optional, Union
-from urllib.parse import urlsplit
 
 import jwt
 import requests
@@ -33,6 +32,7 @@ from msal import (
     UserAssignedManagedIdentity,
 )
 
+from .auth._sharepoint import ClientSecretSharePointTokenError, is_sharepoint_scope
 from .client_certificate import (
     CLIENT_CERTIFICATE_BASE64_SETTING,
     CLIENT_CERTIFICATE_PATH_SETTING,
@@ -49,7 +49,6 @@ from .diagnostics._constants import (
     APP_AUTH_CREDENTIAL_USES,
 )
 from .diagnostics._helpers import record_app_token_client_secret_sharepoint, record_configured_credentials
-from .files.download import ClientSecretSharePointTokenError
 
 DEFAULT_TENANT_FOR_GRAPH_TOKEN = "common"
 TOKEN_EXCHANGE_SCOPE = "api://AzureADTokenExchange/.default"
@@ -82,14 +81,6 @@ CLIENT_SECRET_SHAREPOINT_TOKEN_MESSAGE = (
     "fetched, and other downloads fail."
 )
 
-SHAREPOINT_RESOURCE_ID = "00000003-0000-0ff1-ce00-000000000000"
-SHAREPOINT_HOST_SUFFIXES = (
-    ".sharepoint.com",
-    ".sharepoint.us",
-    ".sharepoint-mil.us",
-    ".sharepoint.cn",
-)
-
 APP_TOKEN_CLIENT_SECRET_SHAREPOINT_MESSAGE = (
     "get_app_token returned a token issued for a client secret for a SharePoint scope. SharePoint doesn't support "
     "tokens issued for a client secret for file downloads. To download a file, use the file helpers on ctx.files, "
@@ -115,27 +106,6 @@ SharePointCredentials = Union[
 The credentials the file download helpers can use for SharePoint tokens. Only these can be a certificate. Never a client
 secret, because SharePoint doesn't support tokens issued for a client secret for file downloads.
 """
-
-
-def is_sharepoint_scope(scope: str) -> bool:
-    """
-    Whether a scope asks for a SharePoint token: SharePoint's resource ID, optionally after ``api://``,
-    or an http(s) URL on a SharePoint host, such as ``https://contoso.sharepoint.com/.default``.
-    """
-    resource = scope.lower().removeprefix("api://")
-    if resource.startswith(SHAREPOINT_RESOURCE_ID):
-        rest = resource[len(SHAREPOINT_RESOURCE_ID) :]
-        if rest == "" or rest.startswith("/"):
-            return True
-
-    try:
-        url = urlsplit(scope)
-        host = url.hostname
-    except ValueError:
-        return False
-    if url.scheme not in ("http", "https") or not host:
-        return False
-    return host.removesuffix(".").endswith(SHAREPOINT_HOST_SUFFIXES)
 
 
 def _client_auth_method_of(token: str) -> Optional[str]:
@@ -335,7 +305,7 @@ class TokenManager:
 
         Args:
             scope: The scope to request, e.g. ``https://contoso.sharepoint.com/.default``.
-            tenant_id: The tenant to get the token in. Defaults to the SharePoint credentials' tenant, then the main
+            tenant_id: The tenant to get the token in. Defaults to the SharePoint credentials' tenant, then the app's
                 credentials'.
 
         Returns:
@@ -350,7 +320,7 @@ class TokenManager:
         if credentials is None:
             return None
 
-        # The SharePoint credentials can be in another tenant than the bot's main credentials.
+        # The SharePoint credentials can be in another tenant than the app's credentials.
         resolved_tenant_id = self._resolve_tenant_id(tenant_id or credentials.tenant_id, self._cloud.login_tenant)
         if resolved_tenant_id is None:
             raise ValueError("tenant_id is required to get a SharePoint token")
@@ -652,7 +622,7 @@ class TokenManager:
     ) -> ConfidentialClientApplication:
         """Get or create ConfidentialClientApplication for FederatedIdentityCredentials."""
         # Cached per tenant and identity. The SharePoint credentials can use a different app or managed identity
-        # from the bot's, and each must get tokens as itself.
+        # from the app's credentials, and each must get tokens as itself.
         key = (
             tenant_id,
             credentials.client_id,
@@ -705,7 +675,7 @@ class TokenManager:
             mi_client_id = credentials.client_id
 
         # ManagedIdentityClient is tenant-agnostic, so one is cached per managed identity. The SharePoint credentials
-        # can use a different managed identity from the bot's, and each must get tokens as itself.
+        # can use a different managed identity from the app's credentials, and each must get tokens as itself.
         cached_client = self._managed_identity_clients.get(mi_client_id)
         if cached_client:
             return cached_client

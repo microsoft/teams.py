@@ -22,6 +22,7 @@ from microsoft_teams.apps.files.errors import (
     FileUrlExpiredError,
     InlineImageAccessError,
     InlineImageTransformationError,
+    _sharepoint_token_error,
 )
 
 
@@ -85,30 +86,23 @@ class TestSharePointTokenGuidance:
     def test_points_a_failed_token_request_at_its_cause_and_common_causes(self):
         message = str(FileSharePointTokenError("credential_failed"))
 
-        assert "The error's `__cause__` has the reason." in message
-        assert "no service principal in the file's tenant" in message
-        assert (
-            "certificate, federated identity credential or managed identity is missing, expired or doesn't match"
-            in message
-        )
+        assert "couldn't get a SharePoint token" in message
+        assert "__cause__" in message
 
     @pytest.mark.parametrize(
-        "reason", ["no_credential", "agentic_identity", "credential_failed", "no_tenant", "client_secret_token"]
+        "reason", ["no_credential", "credential_failed", "client_secret_token", "unexpected_activity"]
     )
-    def test_says_no_request_was_sent(self, reason: FileSharePointTokenReason):
-        assert "no request was sent" in str(FileSharePointTokenError(reason)).lower()
+    def test_says_the_file_cant_be_downloaded(self, reason: FileSharePointTokenReason):
+        assert str(FileSharePointTokenError(reason)).startswith("cannot download file: ")
 
-    def test_points_a_client_secrets_token_at_a_supported_credential(self):
+    def test_says_a_client_secrets_token_isnt_accepted(self):
         message = str(FileSharePointTokenError("client_secret_token"))
 
-        assert "issued for a client secret" in message
-        assert "Configure a certificate, a federated identity credential or a managed identity" in message
+        assert "client-secret token" in message
+        assert "doesn't accept" in message
 
-    def test_doesnt_ask_for_a_credential_on_an_agentic_turn(self):
-        message = str(FileSharePointTokenError("agentic_identity"))
-
-        assert "agentic identity" in message
-        assert "Configure" not in message
+    def test_says_an_unexpected_activity_without_a_detail(self):
+        assert str(FileSharePointTokenError("unexpected_activity")) == "cannot download file: unexpected activity"
 
 
 class TestExpiredUrlGuidance:
@@ -133,7 +127,7 @@ class TestErrorsSurvivePicklingAndCopying:
         "error",
         [
             FileUrlExpiredError("first_fetch"),
-            FileSharePointTokenError("client_secret_token"),
+            _sharepoint_token_error("unexpected_activity", "no tenant ID"),
             FileDownloadError("throttled", 429, error_code="tooManyRequests", retry_after="120"),
             FileScopeNotSupportedError("groupChat"),
             FileCredentialError("agentic_user", "token request failed"),

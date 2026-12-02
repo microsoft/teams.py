@@ -457,6 +457,7 @@ async def download(
     credential: Optional[GraphCredential] = None,
     sharepoint_credential: Optional[SharePointCredential] = None,
     agentic_turn: bool = False,
+    teams_turn: bool = True,
 ) -> Optional[Exception]:
     """Download a personal file from `storage`. Returns the error it raised, if any."""
     target = FileFetchTarget(scope="personal", download_url=url, content_url=content_url, tenant_id=tenant_id)
@@ -468,6 +469,7 @@ async def download(
                 credential=credential,
                 sharepoint_credential=sharepoint_credential,
                 agentic_turn=agentic_turn,
+                teams_turn=teams_turn,
             ) as opened:
                 async for _ in opened.chunks:
                     pass
@@ -491,6 +493,7 @@ def bot_credential(app: App) -> SharePointCredential:
         agentic_user_turn=False,
         tenant_id=CONVERSATION_TENANT,
         get_sharepoint_token=tokens.get_sharepoint_token,
+        get_agentic_sharepoint_token=AsyncMock(return_value=None),
         credential_kind=tokens.sharepoint_credential_kind,
     )
     assert credential is not None
@@ -761,12 +764,21 @@ class TestAFileDownload:
         [outbound] = finished(telemetry, OUTBOUND_SPAN)
         assert dict(outbound.attributes) == outbound_attributes(tenant="conversation")
 
-    async def test_sends_a_pre_authorized_url_without_a_token_on_an_agentic_turn(self, telemetry):
+    @pytest.mark.parametrize(
+        "agentic_turn, teams_turn",
+        [
+            pytest.param(False, False, id="not from Teams"),
+            pytest.param(True, True, id="an agentic recipient with no agentic app ID"),
+        ],
+    )
+    async def test_sends_a_pre_authorized_url_without_a_token_on_an_unexpected_activity(
+        self, telemetry, agentic_turn, teams_turn
+    ):
         storage = Storage()
 
-        assert await download(storage, url=PRE_AUTHORIZED_URL, agentic_turn=True) is None
+        assert await download(storage, url=PRE_AUTHORIZED_URL, agentic_turn=agentic_turn, teams_turn=teams_turn) is None
 
-        attributes = request_attributes(reason="agentic_identity", kind="none", pre_authorized=True)
+        attributes = request_attributes(reason="unexpected_activity", kind="none", pre_authorized=True)
         assert storage.requests == [(PRE_AUTHORIZED_URL, None)]
         assert finished(telemetry, OUTBOUND_SPAN) == []
         [span] = finished(telemetry, DOWNLOAD_SPAN)
@@ -843,26 +855,12 @@ class TestAFileDownload:
         [span] = finished(telemetry, DOWNLOAD_SPAN)
         assert dict(span.attributes) == request_attributes(reason="credential_failed", pre_authorized=True)
 
-    async def test_sends_a_pre_authorized_url_without_a_token_when_there_is_no_tenant(self, telemetry):
-        token = AsyncMock(return_value=SHAREPOINT_TOKEN)
-        credential = SharePointCredential(token=token, conversation_tenant_id=None, kind="certificate")
-        storage = Storage()
-
-        await download(storage, url=PRE_AUTHORIZED_URL, tenant_id=None, sharepoint_credential=credential)
-
-        token.assert_not_awaited()
-        assert storage.requests == [(PRE_AUTHORIZED_URL, None)]
-        assert finished(telemetry, OUTBOUND_SPAN) == []
-        [span] = finished(telemetry, DOWNLOAD_SPAN)
-        assert dict(span.attributes) == request_attributes(reason="no_tenant", pre_authorized=True)
-
     # Only a pre-authorized URL works without a token, so for any other URL the download stops before calling
     # SharePoint, and is recorded as a failure.
 
     @pytest.mark.parametrize(
         "credential, tenant_id, reason, kind, outbound",
         [
-            pytest.param(lambda: None, ATTACHMENT_TENANT, "agentic_identity", "none", [], id="an agentic turn"),
             pytest.param(lambda: None, ATTACHMENT_TENANT, "no_credential", "none", [], id="no credential"),
             pytest.param(
                 lambda: sharepoint_credential(kind="none"),
@@ -877,7 +875,7 @@ class TestAFileDownload:
                     token=AsyncMock(return_value=SHAREPOINT_TOKEN), conversation_tenant_id=None, kind="certificate"
                 ),
                 None,
-                "no_tenant",
+                "unexpected_activity",
                 "certificate",
                 [],
                 id="no tenant",
@@ -923,7 +921,6 @@ class TestAFileDownload:
             storage,
             tenant_id=tenant_id,
             sharepoint_credential=credential(),
-            agentic_turn=reason == "agentic_identity",
         )
 
         attributes = request_attributes(reason=reason, kind=kind, stopped=True)

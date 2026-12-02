@@ -76,6 +76,8 @@ class _AppAuthCertificateSources:
 class _AppAuthCredentialKinds:
     """The kinds of credential. ``none`` means there isn't one."""
 
+    agentic_app: str = "agentic_app"
+    """An agentic app instance's own app-only token, from the agentic app token flow."""
     certificate: str = "certificate"
     client_secret: str = "client_secret"
     federated_identity: str = "federated_identity"
@@ -135,12 +137,9 @@ class _AppFilesDownloadNoTokenReasons:
     """Why a file download had no SharePoint token."""
 
     client_secret_token: str = "client_secret_token"
-    agentic_identity: str = "agentic_identity"
     credential_failed: str = "credential_failed"
     no_credential: str = "no_credential"
-    no_tenant: str = "no_tenant"
-    not_sharepoint: str = "not_sharepoint"
-    not_teams: str = "not_teams"
+    unexpected_activity: str = "unexpected_activity"
 
 
 @dataclass(frozen=True)

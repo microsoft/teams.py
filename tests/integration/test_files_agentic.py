@@ -8,9 +8,9 @@ Licensed under the MIT License.
 #
 # On an agentic user's turn, the file is read through Graph via its `contentUrl` in personal, group chat and channel
 # scope, and its download URL is never fetched. A file with no `contentUrl` is refused before any request. An agentic
-# user's turn missing its IDs fails before any request rather than reading as the bot. An agent instance with no user
-# gets no Graph credential. On any other turn, a file with no download URL is not listed and nothing is sent. The
-# turns through a real app use the blueprint's credentials and read through public Graph, so they are skipped when
+# user's turn missing its IDs fails before any request rather than reading as the bot. An agentic app instance with no
+# user gets no Graph credential. On any other turn, a file with no download URL is not listed and nothing is sent. The
+# turns through a real app use the app's credentials and read through public Graph, so they are skipped when
 # `TEST_GRAPH_BASEURL` names another.
 #
 # On a bot's turn with no SharePoint credential, the file's real SharePoint download URL is read without a token. When
@@ -75,7 +75,7 @@ def _load_env_file() -> None:
 
 _load_env_file()
 
-# The blueprint's credentials and the agentic user to read as, under the names `conftest.py` uses.
+# The app's credentials and the agentic user to read as, under the names `conftest.py` uses.
 CLIENT_ID = os.environ.get("AZURE_CLIENT_ID", "")
 CLIENT_SECRET = os.environ.get("AZURE_CLIENT_SECRET", "")
 TENANT_ID = os.environ.get("AZURE_TENANT_ID", "")
@@ -498,7 +498,7 @@ async def _run_turn(
     content_url: str, recipient: dict[str, str], content: dict[str, str]
 ) -> tuple[_TurnOutcome, list[str]]:
     """
-    Runs a personal message that carries the file at `content_url` through a real app with the blueprint's
+    Runs a personal message that carries the file at `content_url` through a real app with the app's
     credentials. `recipient` adds the agentic IDs, and `content` adds to the file's content. Returns what the handler
     saw, and the host of each request the app sent.
     """
@@ -621,15 +621,17 @@ class TestFilesAgentic:
         assert requests == _Requests()
 
     @pytest.mark.asyncio
-    async def test_gives_an_agent_instance_with_no_user_no_credential_and_never_reads_its_file_through_graph(self):
-        """An agent instance with no user gets no Graph credential, and a file with no download URL is not read."""
+    async def test_gives_an_agentic_app_instance_with_no_user_no_credential_and_never_reads_through_graph(self):
+        """
+        An agentic app instance with no user gets no Graph credential, and a file with no download URL is not read.
+        """
         await _prepare()
         content_url = _require_file()
 
-        # The same agent instance acting as itself, with no user. It has no Graph token of its own, and the app's
-        # token would read as a different identity.
+        # The same agentic app instance acting as itself, with no user. Only an agentic user reads through Graph, and
+        # the app's token would read as a different identity.
         credential, requests = _selected_credential(
-            Account(id="agent-instance", agentic_app_blueprint_id=CLIENT_ID, agentic_app_id=AGENTIC_APP_ID)
+            Account(id="agentic-app-instance", agentic_app_blueprint_id=CLIENT_ID, agentic_app_id=AGENTIC_APP_ID)
         )
         assert credential is None
 
@@ -711,7 +713,7 @@ class TestFilesAgentic:
             pytest.param({}, id="a bot"),
             pytest.param(
                 {"agenticAppBlueprintId": CLIENT_ID, "agenticAppId": AGENTIC_APP_ID, "tenantId": TENANT_ID},
-                id="an agent instance with no user",
+                id="an agentic app instance with no user",
             ),
         ],
     )

@@ -20,8 +20,8 @@ names who was refused.
 class FileError(Exception):
     """
     Base class for the diagnosable failures on the inbound-file path: an expired URL, a download with no SharePoint
-    token, a download URL that isn't on SharePoint or OneDrive, an unsupported scope, a missing Graph credential, a
-    refused read, and an inline image that was refused or could not be converted.
+    token, an unsupported scope, a missing Graph credential, a refused read, and an inline image that was refused or
+    could not be converted.
 
     Lets a caller catch those with one `except` clause, so a new one can be added without callers changing. A
     transport or service failure, such as a Graph 5xx, is not one of these. A download URL's response with another
@@ -82,34 +82,31 @@ class FileUrlExpiredError(FileError):
         self.reason = reason
 
 
-FileSharePointTokenReason = Literal[
-    "no_credential", "agentic_identity", "credential_failed", "no_tenant", "client_secret_token"
-]
+FileSharePointTokenReason = Literal["no_credential", "credential_failed", "client_secret_token", "unexpected_activity"]
 """
 Why a file download had no SharePoint token. See `FileSharePointTokenError`.
-- `no_credential`: the bot has no credential for file downloads. SharePoint doesn't support tokens issued for
-  a client secret for file downloads, so the bot needs a certificate, a federated identity credential or a managed
-  identity.
-- `agentic_identity`: the turn is from an agentic identity, which never uses the bot's SharePoint token, so only
-  pre-authorized URLs can be read. An agentic user's turn never reads a download URL.
+- `no_credential`: there's no credential to get the token with. Either the bot has no certificate, federated identity
+  credential or managed identity (SharePoint doesn't accept tokens issued for a client secret), or no SharePoint
+  credential was passed, as with an `IncomingFile` built by hand.
 - `credential_failed`: the token request failed or returned no token. The failure, when there was one, is the
-  error's `__cause__`. Common causes include, but aren't limited to: the bot's app has no service principal in the
+  error's `__cause__`. Common causes include, but aren't limited to: the app has no service principal in the
   file's tenant, or its certificate, federated identity credential or managed identity is missing, expired or doesn't
   match.
-- `no_tenant`: neither the file attachment nor the conversation has a tenant ID, so no token was requested.
 - `client_secret_token`: the `token` function returned a token issued for a client secret. SharePoint doesn't support
   these for file downloads, so it isn't sent. Configure a certificate, a federated identity credential or a managed
   identity, and file downloads use it instead of the `token` function.
+- `unexpected_activity`: the activity isn't one Teams sends, so no token was sent. For example, it isn't from Teams,
+  its download URL isn't on SharePoint or OneDrive, or it has no tenant ID. The message says which.
 """
 
 
 class FileSharePointTokenError(FileError):
     """
-    Raised when a file download couldn't get a SharePoint token and its download URL isn't pre-authorized. No
-    request is sent.
+    Raised when a file download has no SharePoint token and its download URL isn't pre-authorized. No request is
+    sent.
 
     Only pre-authorized download URLs are fetched without a token. Any other download URL needs a token, so sending
-    the file again won't help. Fix the cause in `reason` instead.
+    the file again won't help. `reason` says why there's no token.
     """
 
     reason: FileSharePointTokenReason
@@ -426,37 +423,38 @@ def _sharepoint_token_message(reason: FileSharePointTokenReason) -> str:
     """
     if reason == "no_credential":
         return (
-            "cannot download file: the bot has no credential for file downloads, and only pre-authorized "
-            "download URLs are fetched without a SharePoint token, so no request was sent. SharePoint doesn't support "
-            "tokens issued for a client secret for file downloads. Configure a certificate, a federated identity "
-            "credential or a managed identity for the bot."
-        )
-    if reason == "agentic_identity":
-        return (
-            "cannot download file: this turn is from an agentic identity, which never sends the bot's SharePoint "
-            "token, and only pre-authorized download URLs are fetched without one, so no request was sent."
+            "cannot download file: the bot has no certificate, federated identity credential or managed identity "
+            "for downloads"
         )
     if reason == "credential_failed":
-        return (
-            "cannot download file: the bot couldn't get a SharePoint token, and only pre-authorized download URLs are "
-            "fetched without one, so no request was sent. The error's `__cause__` has the reason. Common causes: the "
-            "bot's app has no service principal in the file's tenant, or its certificate, federated identity "
-            "credential or managed identity is missing, expired or doesn't match."
-        )
-    if reason == "no_tenant":
-        return (
-            "cannot download file: neither the file attachment nor the conversation has a tenant ID, so the bot "
-            "couldn't request a SharePoint token, and only pre-authorized download URLs are fetched without one. No "
-            "request was sent."
-        )
+        return "cannot download file: couldn't get a SharePoint token; see __cause__"
     if reason == "client_secret_token":
         return (
-            "cannot download file: the token function returned a SharePoint token issued for a client secret, which "
-            "SharePoint doesn't support for file downloads, and only pre-authorized download URLs are fetched "
-            "without a SharePoint token, so no request was sent. Configure a certificate, a federated identity "
-            "credential or a managed identity for the bot. File downloads then use it instead of the token function."
+            "cannot download file: the token option returned a client-secret token, which SharePoint doesn't accept "
+            "for downloads"
         )
+    if reason == "unexpected_activity":
+        return "cannot download file: unexpected activity"
     assert_never(reason)
+
+
+def _sharepoint_token_error(
+    reason: FileSharePointTokenReason, detail: Optional[str] = None
+) -> FileSharePointTokenError:
+    """
+    Build a `FileSharePointTokenError` whose message says more than its reason's default: for `unexpected_activity`,
+    what was unexpected, and for `no_credential`, why there's no credential. Kept private so the constructor stays
+    `FileSharePointTokenError(reason)`.
+
+    Never the URL, the tenant or a token, for the same reason as `_sharepoint_token_message`.
+    """
+    error = FileSharePointTokenError(reason)
+    if detail:
+        prefix = (
+            "cannot download file: unexpected activity" if reason == "unexpected_activity" else "cannot download file"
+        )
+        error.args = (f"{prefix}: {detail}",)
+    return error
 
 
 def _download_message(

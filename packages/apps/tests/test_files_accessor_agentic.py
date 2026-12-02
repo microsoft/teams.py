@@ -251,9 +251,9 @@ class TestFilesAccessorOnAnAppTurnWithADownloadUrl:
         assert urls == [DOWNLOAD_URL]
 
 
-class TestFilesAccessorOnAnAgentInstanceTurn:
-    # Only an agentic user reads through Graph. Any other agentic identity gets no Graph credential, so its turn takes
-    # the `download_url`, as any turn with no credential does.
+class TestFilesAccessorOnAnAgenticAppInstanceTurn:
+    # Only an agentic user reads through Graph. An agentic app instance gets no Graph credential, so its turn takes the
+    # `download_url`, as any turn with no Graph credential does.
 
     @pytest.mark.asyncio
     async def test_lists_a_personal_file_and_download_reads_it_from_the_download_url(self):

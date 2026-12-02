@@ -9,7 +9,8 @@ Licensed under the MIT License.
 # checks that it's for SharePoint and in the app's tenant. It doesn't download a file.
 #
 # It needs a SharePoint host and the app's certificate or managed identity, as `.env.example` shows, and is skipped
-# without them.
+# without them. The agentic app instance's test needs a SharePoint host, the app's client secret and
+# `TEST_AGENTIC_APP_ID` instead, and checks that the token is issued to the agentic app instance rather than the bot.
 
 import base64
 import json
@@ -19,6 +20,7 @@ from typing import Any, Optional, cast
 
 import pytest
 from dotenv import load_dotenv
+from microsoft_teams.api import Account
 from microsoft_teams.apps import App
 from microsoft_teams.apps.files_credential import select_sharepoint_credential
 
@@ -40,7 +42,12 @@ SHAREPOINT_ROOT = os.environ.get("TEST_SHAREPOINT_ROOT", "").rstrip("/")
 
 # The app's IDs, under the names `conftest.py` uses.
 CLIENT_ID = os.environ.get("AZURE_CLIENT_ID", "")
+CLIENT_SECRET = os.environ.get("AZURE_CLIENT_SECRET", "")
 TENANT_ID = os.environ.get("AZURE_TENANT_ID", "")
+
+# An agentic app instance's agentic app ID. Its own app-only token is requested with the app's credentials (here the
+# app's client secret) through the agentic app token exchange.
+AGENTIC_APP_ID = os.environ.get("TEST_AGENTIC_APP_ID", "")
 
 # The settings the app reads for a SharePoint credential other than a client secret: a certificate from a file or from
 # base64, or a managed identity for its federated identity credential.
@@ -50,7 +57,7 @@ CREDENTIAL_SETTINGS = ("CLIENT_CERTIFICATE_PATH", "CLIENT_CERTIFICATE_BASE64", "
 # requested for.
 SHAREPOINT_APP_ID = "00000003-0000-0ff1-ce00-000000000000"
 
-pytestmark = pytest.mark.skipif(
+requires_certificate = pytest.mark.skipif(
     not all([SHAREPOINT_ROOT, CLIENT_ID, TENANT_ID]) or not any(os.environ.get(name) for name in CREDENTIAL_SETTINGS),
     reason="no SharePoint host and credential are configured. Set TEST_SHAREPOINT_ROOT, AZURE_CLIENT_ID, "
     "AZURE_TENANT_ID, and one of CLIENT_CERTIFICATE_PATH, CLIENT_CERTIFICATE_BASE64 or MANAGED_IDENTITY_CLIENT_ID",
@@ -77,6 +84,7 @@ def _claims(token: Optional[str]) -> dict[str, Any]:
 class TestFilesSharePointToken:
     """Tests for getting a real SharePoint token with the credential the download helper uses on a bot turn."""
 
+    @requires_certificate
     @pytest.mark.asyncio
     async def test_gets_a_sharepoint_token_from_a_certificate_or_federated_identity_credential(self):
         """Gets a SharePoint token from a certificate or federated identity credential, in the app's tenant."""
@@ -96,6 +104,7 @@ class TestFilesSharePointToken:
             tenant_id=TENANT_ID,
             get_sharepoint_token=processor.get_sharepoint_token,
             credential_kind=kind,
+            get_agentic_sharepoint_token=processor.get_agentic_sharepoint_token,
         )
         assert credential is not None
 
@@ -120,3 +129,59 @@ class TestFilesSharePointToken:
         assert in_the_tenant
 
         _log.info("got a SharePoint token from the %s credential", kind)
+
+    @pytest.mark.skipif(
+        not all([SHAREPOINT_ROOT, CLIENT_ID, CLIENT_SECRET, TENANT_ID, AGENTIC_APP_ID]),
+        reason="no agentic app instance is configured. Set TEST_SHAREPOINT_ROOT, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET, "
+        "AZURE_TENANT_ID and TEST_AGENTIC_APP_ID",
+    )
+    @pytest.mark.asyncio
+    async def test_gets_an_agentic_app_instances_own_sharepoint_token_not_the_bots(self):
+        """
+        On an agentic app instance's turn, the SharePoint token is issued to the agentic app instance, in the app's
+        tenant.
+        """
+        app = App(client_id=CLIENT_ID, client_secret=CLIENT_SECRET, tenant_id=TENANT_ID)
+        processor = app.activity_processor
+        bot_token_requests: list[str] = []
+
+        async def get_bot_token(scope: str, tenant: Optional[str]):
+            bot_token_requests.append(scope)
+            return await processor.get_sharepoint_token(scope, tenant)
+
+        # The credential an agentic app instance's turn selects, wired the way the app wires it.
+        credential = select_sharepoint_credential(
+            channel_id="msteams",
+            recipient=Account(
+                id="agentic-app-instance",
+                role="agenticAppInstance",
+                agentic_app_id=AGENTIC_APP_ID,
+                agentic_app_blueprint_id=CLIENT_ID,
+            ),
+            agentic_user_turn=False,
+            tenant_id=TENANT_ID,
+            get_sharepoint_token=get_bot_token,
+            get_agentic_sharepoint_token=processor.get_agentic_sharepoint_token,
+        )
+        assert credential is not None
+        assert credential.kind == "agentic_app"
+
+        claims = _claims(await credential.token(f"{SHAREPOINT_ROOT}/.default", TENANT_ID))
+
+        # Booleans only, so a failed assertion can't print a claim.
+        audience = str(claims.get("aud", "")).lower()
+        is_for_sharepoint = (
+            audience == SHAREPOINT_APP_ID
+            or audience.startswith(f"{SHAREPOINT_APP_ID}/")
+            or audience.rstrip("/") == SHAREPOINT_ROOT.lower()
+        )
+        in_the_tenant = str(claims.get("tid", "")).lower() == TENANT_ID.lower()
+        issued_to_the_agentic_app_instance = str(claims.get("appid") or claims.get("azp") or "") == AGENTIC_APP_ID
+
+        assert bool(claims)
+        assert is_for_sharepoint
+        assert in_the_tenant
+        assert issued_to_the_agentic_app_instance
+        assert bot_token_requests == []
+
+        _log.info("got the agentic app instance's own SharePoint token")

@@ -1962,6 +1962,7 @@ class TestSignInFailureMiddlewareChain:
             api_client_settings=None,
             cloud=PUBLIC,
             get_sharepoint_token=AsyncMock(return_value=None),
+            get_agentic_sharepoint_token=AsyncMock(return_value=None),
         )
 
     @staticmethod

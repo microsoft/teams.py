@@ -36,7 +36,7 @@ from microsoft_teams.apps import ActivityContext, ActivityEvent, ActivitySentEve
 from microsoft_teams.apps.app_events import EventManager
 from microsoft_teams.apps.app_process import ActivityProcessor
 from microsoft_teams.apps.events import CoreActivity
-from microsoft_teams.apps.files import FileCredentialError, FileError
+from microsoft_teams.apps.files import FileCredentialError, FileSharePointTokenError
 from microsoft_teams.apps.plugins import PluginBase
 from microsoft_teams.apps.plugins.streamer import PlanConflictStreamError
 from microsoft_teams.apps.routing.router import ActivityHandler, ActivityRouter
@@ -151,6 +151,7 @@ class TestActivityProcessor:
             None,
             PUBLIC,
             get_sharepoint_token=AsyncMock(return_value=None),
+            get_agentic_sharepoint_token=AsyncMock(return_value=None),
         )
 
     @pytest.mark.asyncio
@@ -1375,19 +1376,19 @@ class TestActivityProcessor:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "ids",
+        ("ids", "sharepoint_kind"),
         [
-            pytest.param({"agenticAppId": "agentic-app-id"}, id="an agent instance with no user"),
-            pytest.param({}, id="a blueprint alone"),
+            pytest.param({"agenticAppId": "agentic-app-id"}, "agentic_app", id="an agentic app instance with no user"),
+            pytest.param({}, None, id="a blueprint alone"),
         ],
     )
     async def test_build_context_gives_ctx_files_no_graph_credential_when_not_an_agentic_user(
-        self, activity_processor, ids
+        self, activity_processor, ids, sharepoint_kind
     ):
         """
-        An agentic identity whose recipient has neither an agentic user ID nor the agenticUser role isn't an agentic
-        user. It has no Graph token of its own, and the app's token would read as a different identity, so it gets
-        neither.
+        A recipient with an agentic ID but neither an agentic user ID nor the agenticUser role isn't an agentic user,
+        so it gets no Graph credential: the app's Graph token would read as a different identity. An agentic app
+        instance still gets its own SharePoint credential; a blueprint ID alone gets none.
         """
         activity_processor.fetch_user_token = False
         activity_processor.http_client.http = MagicMock()
@@ -1416,7 +1417,8 @@ class TestActivityProcessor:
 
         assert activity.recipient.agentic_identity is not None
         assert context.files._credential is None
-        assert context.files._sharepoint_credential is None
+        sharepoint_credential = context.files._sharepoint_credential
+        assert (sharepoint_credential.kind if sharepoint_credential else None) == sharepoint_kind
         activity_processor.get_agentic_graph_token.assert_not_awaited()
         activity_processor.get_app_graph_token.assert_not_awaited()
 
@@ -1628,6 +1630,90 @@ class TestActivityProcessor:
         activity_processor.token_provider.get_app_token.assert_not_awaited()
 
     @pytest.mark.asyncio
+    async def test_build_context_gives_an_agentic_app_instance_its_own_sharepoint_token(self, activity_processor):
+        """An agentic app instance's download URL is sent its own app-only token, never the bot's."""
+        activity_processor.fetch_user_token = False
+        activity_processor.http_client.http = MagicMock()
+        activity_processor.get_sharepoint_token.return_value = "sp-token"
+        activity_processor.get_agentic_sharepoint_token = AsyncMock(return_value="agentic-sp-token")
+        core_activity = CoreActivity(
+            type="message",
+            id="activity-sharepoint-agentic-app-instance",
+            service_url="https://service.url",
+            **{
+                "from": {"id": "user-1", "name": "Test User"},
+                "conversation": {"id": "conv-1", "tenantId": "conversation-tenant"},
+                "recipient": {
+                    "id": "bot-1",
+                    "name": "Test Bot",
+                    "role": "agenticAppInstance",
+                    "agenticAppId": "agentic-app-id",
+                    "agenticAppBlueprintId": "blueprint-id",
+                },
+                "channelId": "msteams",
+            },
+        )
+        activity = ActivityTypeAdapter.validate_python(core_activity.model_dump(by_alias=True, exclude_none=True))
+        mock_token = MagicMock(spec=TokenProtocol)
+        mock_token.service_url = "https://service.url"
+        scope = "https://contoso.sharepoint.com/.default"
+
+        context = await activity_processor._build_context(activity, mock_token, [])
+        credential = context.files._sharepoint_credential
+
+        assert credential is not None
+        assert credential.kind == "agentic_app"
+        assert await credential.token(scope, "file-tenant") == "agentic-sp-token"
+        activity_processor.get_agentic_sharepoint_token.assert_awaited_once_with(scope, "agentic-app-id", "file-tenant")
+        activity_processor.get_sharepoint_token.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_build_context_gives_an_agentic_app_instance_with_no_agentic_app_id_no_sharepoint_token(
+        self, activity_processor
+    ):
+        """It never falls back to the bot's token, and the download says the recipient has no agentic app ID."""
+        activity_processor.fetch_user_token = False
+        sent = MagicMock()
+        activity_processor.http_client.http = sent
+        activity_processor.get_agentic_sharepoint_token = AsyncMock(return_value="agentic-sp-token")
+        core_activity = CoreActivity(
+            type="message",
+            id="activity-sharepoint-agentic-app-instance-no-app-id",
+            service_url="https://service.url",
+            **{
+                "from": {"id": "user-1", "name": "Test User"},
+                "conversation": {"id": "conv-1", "conversationType": "personal", "tenantId": "conversation-tenant"},
+                "recipient": {"id": "bot-1", "name": "Test Bot", "role": "agenticAppInstance"},
+                "channelId": "msteams",
+                "attachments": [
+                    {
+                        "contentType": "application/vnd.microsoft.teams.file.download.info",
+                        "contentUrl": "https://contoso.sharepoint.com/personal/a/Documents/report.pdf",
+                        "name": "report.pdf",
+                        "content": {"downloadUrl": "https://contoso.sharepoint.com/download/report.pdf"},
+                    }
+                ],
+            },
+        )
+        activity = ActivityTypeAdapter.validate_python(core_activity.model_dump(by_alias=True, exclude_none=True))
+        mock_token = MagicMock(spec=TokenProtocol)
+        mock_token.service_url = "https://service.url"
+
+        context = await activity_processor._build_context(activity, mock_token, [])
+        file = await context.files.first()
+
+        assert context.files._sharepoint_credential is None
+        assert file is not None
+        with pytest.raises(
+            FileSharePointTokenError, match="unexpected activity: agentic recipient has no agentic app ID"
+        ):
+            async for _ in file.stream():
+                pass
+        activity_processor.get_sharepoint_token.assert_not_awaited()
+        activity_processor.get_agentic_sharepoint_token.assert_not_awaited()
+        sent.send.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_build_context_never_sends_the_sharepoint_token_off_teams(self, activity_processor):
         """On any other channel the sender controls the attachment, so the download stops without a request."""
         activity_processor.fetch_user_token = False
@@ -1661,14 +1747,19 @@ class TestActivityProcessor:
 
         assert context.files._sharepoint_credential is None
         assert file is not None
-        with pytest.raises(FileError, match="the turn isn't from Teams"):
+        with pytest.raises(FileSharePointTokenError, match="unexpected activity: not from Teams"):
             async for _ in file.stream():
                 pass
         activity_processor.get_sharepoint_token.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_build_context_gives_ctx_files_no_sharepoint_credential_on_an_agentic_turn(self, activity_processor):
-        """No agentic turn is sent the bot's app token. An agentic user's files are read through Graph."""
+    async def test_build_context_gives_ctx_files_no_sharepoint_credential_on_an_agentic_users_turn(
+        self, activity_processor
+    ):
+        """
+        An agentic user's turn gets no SharePoint credential, and the bot's token is never sent in its place. Its files
+        are read through Graph.
+        """
         activity_processor.fetch_user_token = False
         activity_processor.http_client.http = MagicMock()
         core_activity = CoreActivity(

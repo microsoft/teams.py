@@ -126,9 +126,10 @@ class IncomingFile:
         """
         `tenant_id` is the tenant the SharePoint token for `download_url` is acquired in. When absent, the
         conversation's tenant on `sharepoint_credential` is used.
-        `sharepoint_credential` gets the bot's SharePoint token for `download_url`. When absent, only a pre-authorized
-        `download_url` is fetched.
-        `agentic_turn` and `teams_turn` say whether the turn is from an agentic identity and whether it's from Teams.
+        `sharepoint_credential` gets the SharePoint token for `download_url`: the bot's, or an agentic app instance's
+        own. When absent, only a pre-authorized `download_url` is fetched.
+        `agentic_turn` says the recipient is an agentic app instance or an agentic user, and `teams_turn` says the
+        activity is from Teams.
         They only change the error raised when there's no `sharepoint_credential`; they never choose how the file is
         fetched.
         """

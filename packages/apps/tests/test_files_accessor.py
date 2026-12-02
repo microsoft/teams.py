@@ -441,7 +441,11 @@ class TestAdditivity:
     "recipient,reason",
     [
         pytest.param(Account(id="bot-id"), "no_credential", id="a bot turn"),
-        pytest.param(Account(id="bot-id", agentic_app_id="agentic-app-id"), "agentic_identity", id="an agentic turn"),
+        pytest.param(
+            Account(id="bot-id", role="agenticAppInstance"),
+            "unexpected_activity",
+            id="an agentic app instance with no agentic app ID",
+        ),
     ],
 )
 async def test_built_directly_without_a_sharepoint_credential_says_why_from_the_turn(recipient, reason) -> None:

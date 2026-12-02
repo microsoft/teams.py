@@ -9,6 +9,7 @@ from typing import Optional
 from microsoft_teams.api import Account, AgenticIdentity, TokenProtocol
 from microsoft_teams.common.http.client_token import Token, resolve_token
 
+from .diagnostics._constants import APP_AUTH_CREDENTIAL_KINDS
 from .files.download import BotApiCredential, GraphCredential, SharePointCredential, is_agentic_turn, is_teams_turn
 from .files.errors import FileActor
 
@@ -22,12 +23,24 @@ def is_agentic_user_turn(recipient: Optional[Account]) -> bool:
     user's turn. This fails closed: if the role were missing, an agentic user's turn would otherwise be read as a bot
     turn, and the bot's own credential would read the file.
 
-    An agent instance acting as itself has no agentic user ID and a different role, so it is not one.
+    An agentic app instance acting as itself has no agentic user ID and a different role, so it is not one.
     """
     if recipient is None:
         return False
 
     return bool(recipient.agentic_user_id) or (recipient.role or "").lower() == "agenticuser"
+
+
+def is_agentic_app_instance_turn(recipient: Optional[Account]) -> bool:
+    """
+    Whether the inbound activity is an agentic app instance's turn: it is not an agentic user's turn (see
+    `is_agentic_user_turn`), and its recipient has an agentic app ID, or its role is `agenticAppInstance` (in any letter
+    case).
+    """
+    if recipient is None or is_agentic_user_turn(recipient):
+        return False
+
+    return bool(recipient.agentic_app_id) or (recipient.role or "").lower() == "agenticappinstance"
 
 
 def _missing_agentic_user_ids(recipient: Optional[Account]) -> list[str]:
@@ -51,12 +64,12 @@ def select_files_credential(
 
     On an agentic user's turn (see `is_agentic_user_turn`), the agentic user reads as itself, never with the app
     token: an app-only token sees what the app may read tenant-wide, a different set from what was shared with the
-    agent, so it would 403 on exactly the files the agent was given. Its token is requested with the recipient's
-    agentic app ID and agentic user ID. When either is missing, no token is requested, and reading a file fails with
-    `FileCredentialError` naming the missing IDs before any request is made.
+    agentic user, so it would 403 on exactly the files the agentic user was given. Its token is requested with the
+    recipient's agentic app ID and agentic user ID. When either is missing, no token is requested, and reading a file
+    fails with `FileCredentialError` naming the missing IDs before any request is made.
 
-    Any other turn gets no Graph credential: a bot reads a file from its `download_url`, and any other agentic identity
-    has no Graph token of its own, while the app's token would read as a different identity.
+    Any other turn gets no Graph credential: a bot's or an agentic app instance's turn reads a file from its
+    `download_url`, and the app's Graph token would read as a different identity.
 
     The token is resolved lazily, so a turn that never touches files never acquires one.
     """
@@ -99,18 +112,26 @@ def select_sharepoint_credential(
     agentic_user_turn: bool,
     tenant_id: Optional[str],
     get_sharepoint_token: Callable[[str, str], Awaitable[Optional[TokenProtocol]]],
+    get_agentic_sharepoint_token: Callable[[str, str, str], Awaitable[Optional[TokenProtocol]]],
     credential_kind: Optional[str] = None,
 ) -> Optional[SharePointCredential]:
     """
-    Build the credential that sends the bot's app-only SharePoint token to a personal file's `download_url`, for the
-    current inbound activity.
+    Build the credential that sends an app-only SharePoint token to a personal file's `download_url`, for the current
+    inbound activity.
 
     Only a Teams turn gets one, including a Teams sub-channel such as `msteams:COPILOT`. On any other channel the sender
-    controls the attachment, so the bot's token could be sent to any SharePoint file the bot can read.
+    controls the attachment, so the token could be sent to any SharePoint file the app can read.
 
-    An agentic user's turn (see `is_agentic_user_turn`), or a turn whose recipient has an agentic app ID, agentic user
-    ID or agentic app blueprint ID, gets none, so the bot's app token is never sent on an agent's behalf. An agentic
-    user's files are read through Graph as the agentic user.
+    On a Teams turn:
+    - An agentic user's turn (see `is_agentic_user_turn`) gets none. Its files are read through Graph as the agentic
+      user.
+    - An agentic app instance's turn (see `is_agentic_app_instance_turn`) gets the agentic app instance's own app-only
+      token, from `get_agentic_sharepoint_token(scope, agentic_app_id, tenant)`. Without an agentic app ID, it gets
+      none.
+    - A recipient with an agentic app blueprint ID but no agentic app ID gets none.
+    - A bot's turn gets the bot's token, from `get_sharepoint_token`.
+
+    The bot's token is never sent for an agentic app instance or an agentic user.
 
     `tenant_id` is the activity's tenant, used when the attachment carries no `tenant_id`. `get_sharepoint_token`
     gets the bot's app-only SharePoint token, never with a client secret. `credential_kind` is the kind of credential
@@ -118,7 +139,24 @@ def select_sharepoint_credential(
 
     The token is resolved lazily, so a turn that never downloads a file never acquires one.
     """
-    if not is_teams_turn(channel_id) or agentic_user_turn or is_agentic_turn(recipient):
+    if not is_teams_turn(channel_id) or agentic_user_turn:
+        return None
+
+    if is_agentic_app_instance_turn(recipient):
+        agentic_app_id = recipient.agentic_app_id if recipient else None
+        if not agentic_app_id:
+            return None
+        get_agentic_token = get_agentic_sharepoint_token
+
+        async def agentic_token(scope: str, tenant: str) -> Optional[str]:
+            resolved = await get_agentic_token(scope, agentic_app_id, tenant)
+            return str(resolved) if resolved else None
+
+        return SharePointCredential(
+            token=agentic_token, conversation_tenant_id=tenant_id, kind=APP_AUTH_CREDENTIAL_KINDS.agentic_app
+        )
+
+    if is_agentic_turn(recipient):
         return None
 
     async def token(scope: str, tenant: str) -> Optional[str]:

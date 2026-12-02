@@ -73,7 +73,7 @@ class TestIsAgenticUserTurn:
             pytest.param(
                 Account(id="bot-1", role="agenticAppInstance", agentic_app_id="agentic-app-1"),
                 False,
-                id="an agent instance with no user",
+                id="an agentic app instance with no user",
             ),
             pytest.param(Account(id="bot-1", agentic_user_id=""), False, id="an empty user ID"),
             pytest.param(None, False, id="no recipient"),
@@ -127,7 +127,7 @@ class TestSelectFilesCredential:
         [
             pytest.param(
                 Account(id="bot-1", agentic_app_blueprint_id="blueprint-1", agentic_app_id="agentic-app-1"),
-                id="an agent instance with no user",
+                id="an agentic app instance with no user",
             ),
             pytest.param(Account(id="bot-1", agentic_app_blueprint_id="blueprint-1"), id="a blueprint alone"),
             pytest.param(
@@ -136,7 +136,7 @@ class TestSelectFilesCredential:
             ),
         ],
     )
-    def test_builds_none_for_an_agentic_identity_that_is_not_an_agentic_user(self, recipient: Account):
+    def test_builds_none_for_an_agentic_app_instance_or_a_blueprint_alone(self, recipient: Account):
         # Neither token reads as this identity: it has no Graph token of its own, and the app's token sees a different
         # set of files.
         credential, get_agentic = _selector(recipient=recipient, agentic_token=FakeToken("agentic-token"))
@@ -230,6 +230,7 @@ class TestSelectSharePointCredential:
 
     def test_builds_none_on_an_agentic_users_turn_so_the_bots_token_is_never_sent(self):
         get_sharepoint_token = AsyncMock(return_value=FakeToken("sp-token"))
+        get_agentic_sharepoint_token = AsyncMock(return_value=FakeToken("agentic-sp-token"))
 
         credential = select_sharepoint_credential(
             channel_id="msteams",
@@ -237,10 +238,12 @@ class TestSelectSharePointCredential:
             agentic_user_turn=True,
             tenant_id="tenant-1",
             get_sharepoint_token=get_sharepoint_token,
+            get_agentic_sharepoint_token=get_agentic_sharepoint_token,
         )
 
         assert credential is None
         get_sharepoint_token.assert_not_awaited()
+        get_agentic_sharepoint_token.assert_not_awaited()
 
     def test_builds_none_on_an_agentic_users_turn_whose_recipient_has_no_agentic_ids(self):
         get_sharepoint_token = AsyncMock(return_value=FakeToken("sp-token"))
@@ -251,6 +254,7 @@ class TestSelectSharePointCredential:
             agentic_user_turn=True,
             tenant_id="tenant-1",
             get_sharepoint_token=get_sharepoint_token,
+            get_agentic_sharepoint_token=AsyncMock(return_value=None),
         )
 
         assert credential is None
@@ -259,13 +263,14 @@ class TestSelectSharePointCredential:
     @pytest.mark.parametrize(
         "ids",
         [
-            pytest.param({"agentic_app_id": "agentic-app-1"}, id="agentic app ID only"),
             pytest.param({"agentic_user_id": "agentic-user-1"}, id="agentic user ID only"),
             pytest.param({"agentic_app_blueprint_id": "blueprint-1"}, id="blueprint ID only"),
+            pytest.param({"role": "agenticAppInstance"}, id="agentic app instance role without an agentic app ID"),
         ],
     )
-    def test_builds_none_when_the_recipient_has_any_agentic_id_even_off_an_agentic_users_turn(self, ids: dict):
+    def test_builds_none_for_a_recipient_with_no_agentic_app_id_even_off_an_agentic_users_turn(self, ids: dict):
         get_sharepoint_token = AsyncMock(return_value=FakeToken("sp-token"))
+        get_agentic_sharepoint_token = AsyncMock(return_value=FakeToken("agentic-sp-token"))
 
         credential = select_sharepoint_credential(
             channel_id="msteams",
@@ -273,10 +278,51 @@ class TestSelectSharePointCredential:
             agentic_user_turn=False,
             tenant_id="tenant-1",
             get_sharepoint_token=get_sharepoint_token,
+            get_agentic_sharepoint_token=get_agentic_sharepoint_token,
         )
 
         assert credential is None
         get_sharepoint_token.assert_not_awaited()
+        get_agentic_sharepoint_token.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("role", [None, "agenticAppInstance", "AGENTICAPPINSTANCE"])
+    async def test_gives_an_agentic_app_instance_its_own_token_never_the_bots(self, role: Optional[str]):
+        get_sharepoint_token = AsyncMock(return_value=FakeToken("sp-token"))
+        get_agentic_sharepoint_token = AsyncMock(return_value=FakeToken("agentic-sp-token"))
+
+        credential = select_sharepoint_credential(
+            channel_id="msteams",
+            recipient=Account(id="bot-1", role=role, agentic_app_id="agentic-app-1"),
+            agentic_user_turn=False,
+            tenant_id="tenant-1",
+            get_sharepoint_token=get_sharepoint_token,
+            credential_kind="certificate",
+            get_agentic_sharepoint_token=get_agentic_sharepoint_token,
+        )
+
+        assert credential is not None
+        assert credential.kind == "agentic_app"
+        assert credential.conversation_tenant_id == "tenant-1"
+        get_agentic_sharepoint_token.assert_not_awaited()
+        assert await credential.token(self.SCOPE, "file-tenant") == "agentic-sp-token"
+        get_agentic_sharepoint_token.assert_awaited_once_with(self.SCOPE, "agentic-app-1", "file-tenant")
+        get_sharepoint_token.assert_not_awaited()
+
+    def test_builds_none_for_an_agentic_app_instance_off_teams(self):
+        get_agentic_sharepoint_token = AsyncMock(return_value=FakeToken("agentic-sp-token"))
+
+        credential = select_sharepoint_credential(
+            channel_id="webchat",
+            recipient=Account(id="bot-1", role="agenticAppInstance", agentic_app_id="agentic-app-1"),
+            agentic_user_turn=False,
+            tenant_id="tenant-1",
+            get_sharepoint_token=AsyncMock(return_value=FakeToken("sp-token")),
+            get_agentic_sharepoint_token=get_agentic_sharepoint_token,
+        )
+
+        assert credential is None
+        get_agentic_sharepoint_token.assert_not_awaited()
 
     @pytest.mark.parametrize("channel_id", ["webchat", "directline", "msteamsx", "", None])
     def test_builds_none_off_teams_because_the_sender_controls_the_attachment(self, channel_id):
@@ -288,6 +334,7 @@ class TestSelectSharePointCredential:
             agentic_user_turn=False,
             tenant_id="tenant-1",
             get_sharepoint_token=get_sharepoint_token,
+            get_agentic_sharepoint_token=AsyncMock(return_value=None),
         )
 
         assert credential is None
@@ -300,6 +347,7 @@ class TestSelectSharePointCredential:
             agentic_user_turn=False,
             tenant_id="tenant-1",
             get_sharepoint_token=AsyncMock(return_value=FakeToken("sp-token")),
+            get_agentic_sharepoint_token=AsyncMock(return_value=None),
         )
 
         assert credential is not None
@@ -314,6 +362,7 @@ class TestSelectSharePointCredential:
             agentic_user_turn=False,
             tenant_id="tenant-42",
             get_sharepoint_token=get_sharepoint_token,
+            get_agentic_sharepoint_token=AsyncMock(return_value=None),
         )
 
         assert credential is not None
@@ -330,6 +379,7 @@ class TestSelectSharePointCredential:
             agentic_user_turn=False,
             tenant_id=None,
             get_sharepoint_token=AsyncMock(return_value=None),
+            get_agentic_sharepoint_token=AsyncMock(return_value=None),
         )
 
         assert credential is not None

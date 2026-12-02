@@ -304,7 +304,7 @@ class TestSharePointToken:
             "no tenantId on the file attachment; using the conversation tenant 'conversation-tenant'" in caplog.messages
         )
 
-    async def test_sends_a_pre_authorized_url_without_a_token_when_no_tenant_is_known(self, tracer, caplog):
+    async def test_sends_a_pre_authorized_url_without_a_token_when_the_tenant_is_unknown(self, tracer, caplog):
         caplog.set_level(logging.DEBUG, logger=LOGGER)
         rec = _Recorder()
         token = AsyncMock(return_value=SP_TOKEN)
@@ -323,6 +323,9 @@ class TestSharePointToken:
             in caplog.messages
         )
         assert NO_TOKEN_DEBUG in caplog.messages
+        attributes = _download_span(tracer).attributes
+        assert attributes["files.download.no_token_reason"] == "unexpected_activity"
+        assert attributes["files.download.stopped"] is False
 
     async def test_sends_a_pre_authorized_url_without_a_token_when_acquisition_fails(
         self, tracer, recorded_exceptions, caplog
@@ -447,81 +450,103 @@ class TestAUrlThatIsntPreAuthorizedWithNoToken:
     """Only a pre-authorized URL is sent without a SharePoint token. Any other is stopped before the request."""
 
     @pytest.mark.parametrize(
-        "make_credential,tenant_id,reason,fails",
+        "make_credential,tenant_id,turn,reason,message,fails",
         [
-            pytest.param(lambda failure: None, "file-tenant", "agentic_identity", False, id="an agentic turn"),
-            pytest.param(lambda failure: None, "file-tenant", "no_credential", False, id="no credential is given"),
             pytest.param(
                 lambda failure: SharePointCredential(token=AsyncMock(return_value=SP_TOKEN), kind="none"),
                 "file-tenant",
+                {},
                 "no_credential",
+                "cannot download file: the bot has no certificate, federated identity credential or managed identity "
+                "for downloads",
                 False,
-                id="the SharePoint credential is none",
+                id="the bot has no credential for downloads",
             ),
             pytest.param(
-                lambda failure: SharePointCredential(token=AsyncMock(return_value=SP_TOKEN)),
-                None,
-                "no_tenant",
+                lambda failure: None,
+                "file-tenant",
+                {},
+                "no_credential",
+                "cannot download file: no SharePoint credential was passed",
                 False,
-                id="neither the attachment nor the conversation has a tenant",
+                id="no SharePoint credential is passed",
             ),
             pytest.param(
                 lambda failure: SharePointCredential(token=AsyncMock(side_effect=failure)),
                 "file-tenant",
+                {},
                 "credential_failed",
+                "cannot download file: couldn't get a SharePoint token; see __cause__",
                 True,
                 id="the token request fails",
             ),
             pytest.param(
                 lambda failure: SharePointCredential(token=AsyncMock(return_value=None)),
                 "file-tenant",
+                {},
                 "credential_failed",
+                "cannot download file: couldn't get a SharePoint token; see __cause__",
                 False,
                 id="the token request returns nothing",
             ),
             pytest.param(
                 lambda failure: SharePointCredential(token=AsyncMock(side_effect=ClientSecretSharePointTokenError())),
                 "file-tenant",
+                {},
                 "client_secret_token",
+                "cannot download file: the token option returned a client-secret token, which SharePoint doesn't "
+                "accept for downloads",
                 False,
                 id="the token was issued for a client secret",
             ),
+            pytest.param(
+                lambda failure: None,
+                "file-tenant",
+                {"teams_turn": False},
+                "unexpected_activity",
+                "cannot download file: unexpected activity: not from Teams",
+                False,
+                id="the activity isn't from Teams",
+            ),
+            pytest.param(
+                lambda failure: SharePointCredential(token=AsyncMock(return_value=SP_TOKEN)),
+                None,
+                {},
+                "unexpected_activity",
+                "cannot download file: unexpected activity: no tenant ID",
+                False,
+                id="neither the attachment nor the conversation has a tenant",
+            ),
+            pytest.param(
+                lambda failure: None,
+                "file-tenant",
+                {"agentic_turn": True},
+                "unexpected_activity",
+                "cannot download file: unexpected activity: agentic recipient has no agentic app ID",
+                False,
+                id="an agentic recipient has no agentic app ID",
+            ),
         ],
     )
-    async def test_is_stopped_without_a_request_when(self, make_credential, tenant_id, reason, fails):
+    async def test_is_stopped_without_a_request_when(
+        self, tracer, make_credential, tenant_id, turn, reason, message, fails
+    ):
         rec = _Recorder()
         failure = Exception("AADSTS7000229: The client application is missing service principal in the tenant.")
 
         with pytest.raises(FileSharePointTokenError) as err:
             async with open_file_stream(
-                _target(tenant_id),
-                client=rec.client,
-                sharepoint_credential=make_credential(failure),
-                agentic_turn=reason == "agentic_identity",
+                _target(tenant_id), client=rec.client, sharepoint_credential=make_credential(failure), **turn
             ):
                 pass
 
         assert err.value.reason == reason
+        # Never the URL or the tenant: telemetry records the message.
+        assert str(err.value) == message
         assert err.value.__cause__ is (failure if fails else None)
         assert rec.calls == []
-
-    async def test_is_stopped_with_a_file_error_off_teams(self, tracer):
-        rec = _Recorder()
-
-        with pytest.raises(FileError) as err:
-            async with open_file_stream(_target("file-tenant"), client=rec.client, teams_turn=False):
-                pass
-
-        assert rec.calls == []
-        # Not a problem with the bot's credential, so not `FileSharePointTokenError`.
-        assert type(err.value) is FileError
-        assert str(err.value) == (
-            "cannot download file: the turn isn't from Teams, so the bot's SharePoint token wasn't sent, and only "
-            "pre-authorized download URLs are fetched without one. No request was sent. On any other channel the "
-            "sender controls the attachment, so the bot's token could be sent to any SharePoint file the bot can read."
-        )
         attributes = _download_span(tracer).attributes
-        assert attributes["files.download.no_token_reason"] == "not_teams"
+        assert attributes["files.download.no_token_reason"] == reason
         assert (attributes["files.download.token"], attributes["files.download.stopped"]) == ("not_sent", True)
 
     async def test_is_stopped_without_a_request_when_the_url_cant_be_parsed(self):
@@ -537,44 +562,6 @@ class TestAUrlThatIsntPreAuthorizedWithNoToken:
 
         assert err.value.reason == "no_credential"
         assert rec.calls == []
-
-    @pytest.mark.parametrize(
-        "credential,expected",
-        [
-            pytest.param(
-                SharePointCredential(token=AsyncMock(), kind="none"),
-                "cannot download file: the bot has no credential for file downloads, and only "
-                "pre-authorized download URLs are fetched without a SharePoint token, so no request was sent. "
-                "SharePoint doesn't support tokens issued for a client secret for file downloads. Configure a "
-                "certificate, a federated identity credential or a managed identity for the bot.",
-                id="no credential",
-            ),
-            pytest.param(
-                None,
-                "cannot download file: this turn is from an agentic identity, which never sends the bot's SharePoint "
-                "token, and only pre-authorized download URLs are fetched without one, so no request was sent.",
-                id="an agentic turn",
-            ),
-        ],
-    )
-    async def test_says_why_theres_no_token_and_what_to_configure_never_the_url_or_the_tenant(
-        self, credential, expected
-    ):
-        rec = _Recorder()
-
-        with pytest.raises(FileSharePointTokenError) as err:
-            async with open_file_stream(
-                _target("file-tenant"),
-                client=rec.client,
-                sharepoint_credential=credential,
-                agentic_turn=credential is None,
-            ):
-                pass
-
-        message = str(err.value)
-        assert message == expected
-        assert "contoso" not in message
-        assert "file-tenant" not in message
 
     async def test_keeps_the_exception_the_caller_was_handling_as_its_context(self):
         # The stop isn't chained to anything when there was no failure, so it shouldn't hide what the caller was
@@ -893,7 +880,7 @@ class TestATokenThatIsntForSharePoint:
         rec = _Recorder()
         token = AsyncMock(return_value=_jwt({"aud": "https://graph.microsoft.com"}))
 
-        with pytest.raises(FileError) as err:
+        with pytest.raises(FileSharePointTokenError) as err:
             async with open_file_stream(
                 _target("file-tenant", self.GRAPH_URL),
                 client=rec.client,
@@ -903,13 +890,10 @@ class TestATokenThatIsntForSharePoint:
 
         token.assert_awaited_once_with("https://graph.microsoft.com/.default", "file-tenant")
         assert rec.calls == []
-        # Not a problem with the bot's credential, so not `FileSharePointTokenError`.
-        assert type(err.value) is FileError
+        assert err.value.reason == "unexpected_activity"
         assert err.value.__cause__ is None
         assert str(err.value) == (
-            "cannot download file: the download URL isn't on SharePoint or OneDrive, so the bot's SharePoint token "
-            "wasn't sent, and only pre-authorized download URLs are fetched without one. No request was sent. Teams "
-            "file attachments are always on SharePoint or OneDrive, so check where this attachment came from."
+            "cannot download file: unexpected activity: the download URL isn't on SharePoint or OneDrive"
         )
         assert "graph.microsoft.com" not in str(err.value)
         auth_span = _auth_outbound(tracer)
@@ -917,7 +901,7 @@ class TestATokenThatIsntForSharePoint:
         # Only the download span records the error. Not having a SharePoint token isn't a failure to get one.
         assert [span for span, *_ in recorded_exceptions] == [_download_span(tracer)]
         attributes = _download_span(tracer).attributes
-        assert attributes["files.download.no_token_reason"] == "not_sharepoint"
+        assert attributes["files.download.no_token_reason"] == "unexpected_activity"
         assert (attributes["files.download.token"], attributes["files.download.stopped"]) == ("not_sent", True)
 
     async def test_isnt_sent_with_a_pre_authorized_url_which_is_fetched_without_it(self):

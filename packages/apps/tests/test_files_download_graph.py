@@ -267,7 +267,7 @@ class TestGraphSharePath:
 
     @pytest.mark.asyncio
     async def test_points_each_actor_at_the_remedy_that_actually_applies_to_it(self):
-        # An agent identity gets Graph scopes from its blueprint, so its error links the agent permission model.
+        # An agentic user gets Graph scopes from inheritable permissions or a direct grant, so its error links the docs.
         rec = _Recorder([200])
 
         with pytest.raises(FileCredentialError) as agentic_err:
