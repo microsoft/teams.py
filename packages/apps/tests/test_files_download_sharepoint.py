@@ -621,7 +621,7 @@ class TestAStatusThatIsntASuccess:
         assert type(error) is FileAccessError
         assert (error.status, error.actor, error.error_code, error.details) == (status, "app", None, None)
         assert str(error) == (
-            f"cannot download file: SharePoint refused the request as the app (status {status}). The download URL "
+            f"cannot download file: SharePoint refused the request for the app (status {status}). The download URL "
             "hasn't expired, so sending the file again likely won't help."
         )
         assert len(responder.calls) == 1
@@ -661,7 +661,7 @@ class TestAStatusThatIsntASuccess:
         assert type(error) is FileAccessError
         assert (error.status, error.actor) == (403, "app")
         assert str(error) == (
-            "cannot download file: SharePoint refused the request as the app (status 403). The download URL's expiry "
+            "cannot download file: SharePoint refused the request for the app (status 403). The download URL's expiry "
             "couldn't be read, so it isn't known to have expired. If the file wasn't sent recently, it may have to be "
             "sent again."
         )

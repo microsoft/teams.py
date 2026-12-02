@@ -609,7 +609,7 @@ def _download_url_refused_error(
         status,
         "app",
         error_code=error_code,
-        message=f"cannot download file: SharePoint refused the request as the app ({answer}). {why}",
+        message=f"cannot download file: SharePoint refused the request for the app ({answer}). {why}",
     )
 
 
