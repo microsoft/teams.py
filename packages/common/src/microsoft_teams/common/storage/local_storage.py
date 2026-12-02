@@ -46,6 +46,8 @@ class LocalStorage(Storage[str, V]):
     ):
         self._store = OrderedDict(data or {})
         self._options = options or LocalStorageOptions()
+        if self._options.max:
+            self._evict_to(self._options.max)
 
     def get(self, key: str) -> Optional[V]:
         if key not in self._store:
@@ -61,10 +63,15 @@ class LocalStorage(Storage[str, V]):
     def set(self, key: str, value: V) -> None:
         if key in self._store:
             del self._store[key]
-        elif self._options.max and len(self._store) >= self._options.max:
-            self._store.popitem(last=False)
+        elif self._options.max:
+            self._evict_to(self._options.max - 1)
 
         self._store[key] = value
+
+    def _evict_to(self, limit: int) -> None:
+        """Drop least recently used items until at most ``limit`` remain."""
+        while len(self._store) > limit:
+            self._store.popitem(last=False)
 
     async def async_set(self, key: str, value: V) -> None:
         return self.set(key, value)

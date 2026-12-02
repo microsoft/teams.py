@@ -40,3 +40,27 @@ def test_max_size() -> None:
     assert storage.get("d") == 4
     assert storage.keys == ["b", "c", "d"]
     assert storage.size == 3
+
+
+def test_initial_data_over_max_keeps_most_recent_items() -> None:
+    storage = LocalStorage[int]({"a": 1, "b": 2, "c": 3}, LocalStorageOptions(max=2))
+
+    assert storage.size == 2
+    assert storage.keys == ["b", "c"]
+
+
+def test_set_after_initial_data_over_max_stays_within_max() -> None:
+    storage = LocalStorage[int]({"a": 1, "b": 2, "c": 3}, LocalStorageOptions(max=2))
+
+    storage.set("d", 4)
+
+    assert storage.size == 2
+    assert storage.keys == ["c", "d"]
+
+
+def test_max_zero_means_no_limit() -> None:
+    storage = LocalStorage[int]({"a": 1, "b": 2}, LocalStorageOptions(max=0))
+
+    storage.set("c", 3)
+
+    assert storage.size == 3
