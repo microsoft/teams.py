@@ -88,3 +88,15 @@ def test_set_evicts_every_excess_item_when_store_is_over_max() -> None:
 def test_negative_max_is_rejected() -> None:
     with pytest.raises(ValueError, match="max"):
         LocalStorage[int]({"a": 1}, LocalStorageOptions(max=-1))
+
+
+def test_overwriting_existing_key_while_over_max_evicts_nothing() -> None:
+    storage = LocalStorage[int](options=LocalStorageOptions(max=2))
+    storage.set("a", 1)
+    storage.set("b", 2)
+    storage.store["c"] = 3
+
+    storage.set("a", 10)
+
+    assert storage.keys == ["b", "c", "a"]
+    assert storage.get("a") == 10
