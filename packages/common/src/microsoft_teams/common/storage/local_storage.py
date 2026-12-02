@@ -46,6 +46,8 @@ class LocalStorage(Storage[str, V]):
     ):
         self._store = OrderedDict(data or {})
         self._options = options or LocalStorageOptions()
+        if self._options.max is not None and self._options.max < 0:
+            raise ValueError(f"LocalStorageOptions.max must be None or >= 0, got {self._options.max}")
         if self._options.max:
             self._evict_to(self._options.max)
 
