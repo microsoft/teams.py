@@ -3,15 +3,17 @@ Copyright (c) Microsoft Corporation. All rights reserved.
 Licensed under the MIT License.
 """
 
+import re
 from contextlib import contextmanager
 from dataclasses import dataclass
 from time import perf_counter
-from typing import Generator, Optional
+from typing import Generator, Iterable, Mapping, Optional
 
 from httpx2 import HTTPStatusError
 from opentelemetry import metrics, trace
-from opentelemetry.metrics import Counter, Histogram, Meter
+from opentelemetry.metrics import CallbackOptions, Counter, Histogram, Meter, Observation
 from opentelemetry.trace import Span, Status, StatusCode, Tracer
+from opentelemetry.util.types import AttributeValue
 
 from ._constants import (
     APP_ATTRIBUTE_NAMES,
@@ -21,6 +23,11 @@ from ._constants import (
     APP_SPAN_NAMES,
 )
 from ._telemetry import TeamsBotApplicationTelemetry
+
+_ENTRA_ERROR_CODE = re.compile(r"\bAADSTS\d+\b")
+
+# The distinct sets of credential attributes reported so far, which the gauge reports on every collection.
+_configured_credentials: dict[frozenset[tuple[str, str]], dict[str, str]] = {}
 
 
 @dataclass
@@ -44,6 +51,23 @@ def get_meter() -> Meter:
 
 def get_activities_received_counter() -> Counter:
     return get_meter().create_counter(APP_METRIC_NAMES.activities_received)
+
+
+def get_app_token_client_secret_sharepoint_counter() -> Counter:
+    return get_meter().create_counter(
+        APP_METRIC_NAMES.app_token_client_secret_sharepoint,
+        description="Number of tokens issued for a client secret that get_app_token returned for a SharePoint scope.",
+    )
+
+
+def get_files_download_requests_counter() -> Counter:
+    return get_meter().create_counter(
+        APP_METRIC_NAMES.files_download_requests,
+        description=(
+            "Number of requests the file helpers sent to a personal file's download URL, plus downloads stopped "
+            "because there was no SharePoint token for a URL that isn't pre-authorized."
+        ),
+    )
 
 
 def get_handler_dispatched_counter() -> Counter:
@@ -80,6 +104,38 @@ def get_turn_duration_histogram() -> Histogram:
 
 def record_activity_received(activity_type: str) -> None:
     get_activities_received_counter().add(1, {APP_ATTRIBUTE_NAMES.activity_type: activity_type})
+
+
+def record_app_token_client_secret_sharepoint() -> None:
+    """Record get_app_token returning a token issued for a client secret for a SharePoint scope."""
+    get_app_token_client_secret_sharepoint_counter().add(1)
+
+
+def _observe_configured_credentials(_options: CallbackOptions) -> Iterable[Observation]:
+    return [Observation(1, attributes) for attributes in list(_configured_credentials.values())]
+
+
+def record_configured_credentials(attribute_sets: Iterable[Mapping[str, str]]) -> None:
+    """
+    Record the kinds of credential an app is configured with. An observable gauge reports each distinct set of
+    attributes with the value 1 on every collection.
+    """
+    for attributes in attribute_sets:
+        _configured_credentials[frozenset(attributes.items())] = dict(attributes)
+    # Creating it again returns the one already created, with its callback.
+    get_meter().create_observable_gauge(
+        APP_METRIC_NAMES.auth_credentials,
+        callbacks=[_observe_configured_credentials],
+        description="The kinds of credential Teams apps are configured with. Always 1.",
+    )
+
+
+def record_files_download_request(attributes: Mapping[str, AttributeValue]) -> None:
+    """
+    Record a file download request sent by the file helpers, or a download stopped because there was no SharePoint
+    token for a URL that isn't pre-authorized.
+    """
+    get_files_download_requests_counter().add(1, attributes)
 
 
 def record_handler_dispatched(handler_type: str, handler_dispatch: str) -> None:
@@ -155,6 +211,22 @@ def record_turn_duration(duration_ms: float, activity_type: str) -> None:
 def record_exception(span: Span, exception: BaseException) -> None:
     span.record_exception(exception)
     span.set_status(Status(StatusCode.ERROR, str(exception)))
+
+
+def entra_error_code_of(error: BaseException) -> Optional[str]:
+    """
+    The first Entra error code, such as ``AADSTS700016``, in an error's message or the messages of the errors
+    that caused it. None when there's none.
+    """
+    current: Optional[BaseException] = error
+    for _ in range(5):
+        if current is None:
+            return None
+        match = _ENTRA_ERROR_CODE.search(str(current))
+        if match:
+            return match.group(0)
+        current = current.__cause__ or current.__context__
+    return None
 
 
 @contextmanager

@@ -7,14 +7,16 @@ Licensed under the MIT License.
 
 import base64
 import json
-import logging
+import time
 from typing import List, Optional
+from unittest.mock import AsyncMock
 
 import httpx2
 import pytest
 from microsoft_teams.apps.files.download import (
     FileFetchTarget,
     GraphCredential,
+    SharePointCredential,
     open_file_stream,
 )
 from microsoft_teams.apps.files.errors import (
@@ -27,7 +29,10 @@ from microsoft_teams.apps.files.errors import (
 from microsoft_teams.apps.files.graph_share import encode_sharing_url
 
 CONTENT_URL = "https://contoso.sharepoint.com/personal/a/Documents/report.pdf"
-DOWNLOAD_URL = "https://contoso.sharepoint.com/personal/a/_layouts/15/download.aspx?UniqueId=1"
+# Only a pre-authorized URL is sent without a SharePoint token.
+DOWNLOAD_URL = (
+    "https://contoso.sharepoint.com/personal/a/_layouts/15/download.aspx?UniqueId=1&tempauth=not-a-real-tempauth"
+)
 
 
 def _jwt(claims: dict) -> str:
@@ -38,6 +43,15 @@ def _jwt(claims: dict) -> str:
         return raw.rstrip("=")
 
     return f"{seg({'alg': 'RS256'})}.{seg(claims)}.sig"
+
+
+SHAREPOINT_TOKEN = _jwt({"aud": "00000003-0000-0ff1-ce00-000000000000"})
+
+
+def _expired_download_url() -> str:
+    """A pre-authorized URL whose grant expired an hour ago."""
+    claims = base64.urlsafe_b64encode(json.dumps({"exp": int(time.time()) - 3600}).encode()).decode().rstrip("=")
+    return DOWNLOAD_URL.replace("not-a-real-tempauth", f"x.{claims}.x")
 
 
 APP_JWT = _jwt({"roles": ["Files.Read.All"]})
@@ -107,8 +121,8 @@ class TestGraphSharePath:
         assert f"/shares/{encode_sharing_url(CONTENT_URL)}/driveItem/content" in str(rec.calls[0].url)
 
     @pytest.mark.asyncio
-    async def test_never_sends_authorization_on_the_preauth_path(self):
-        # This URL carries its own credential and points at third-party storage, so a bot token must not ride along.
+    async def test_never_sends_the_graph_token_to_the_download_url(self):
+        # This URL points at file storage, so the Graph token must not ride along.
         rec = _Recorder([200])
 
         async with open_file_stream(
@@ -129,21 +143,6 @@ class TestGraphSharePath:
             pass
 
         assert rec.auth_of(0) == f"Bearer {AGENTIC_JWT}"
-
-    @pytest.mark.asyncio
-    async def test_reports_no_graph_credential_before_any_request(self):
-        rec = _Recorder([200])
-
-        with pytest.raises(FileCredentialError) as err:
-            async with open_file_stream(_target(content_url=CONTENT_URL), client=rec.client):
-                pass
-
-        assert err.value.actor is None
-        # And the message must not name one either. Defaulting to "the app" here would hand the reader the app
-        # remedy, which is wrong guidance for a failure where no identity was ever selected.
-        assert "no identity had been selected" in str(err.value)
-        assert "the app has no usable Graph credential" not in str(err.value)
-        assert len(rec.calls) == 0
 
     @pytest.mark.asyncio
     async def test_carries_the_acquisition_failure_as_details_when_the_credential_raises(self):
@@ -174,11 +173,11 @@ class TestGraphSharePath:
 
         with pytest.raises(FileCredentialError) as err:
             async with open_file_stream(
-                _target(content_url=CONTENT_URL), client=rec.client, credential=_credential(token=roleless)
+                _target(content_url=CONTENT_URL), client=rec.client, credential=_credential("agentic_user", roleless)
             ):
                 pass
 
-        assert err.value.actor == "app"
+        assert err.value.actor == "agentic_user"
         assert len(rec.calls) == 0
 
     @pytest.mark.asyncio
@@ -224,7 +223,9 @@ class TestGraphSharePath:
 
         with pytest.raises(FileUrlExpiredError):
             async with open_file_stream(
-                _target(download_url=DOWNLOAD_URL, content_url=CONTENT_URL), client=rec.client, credential=unrelated
+                _target(download_url=_expired_download_url(), content_url=CONTENT_URL),
+                client=rec.client,
+                credential=unrelated,
             ):
                 pass
 
@@ -266,10 +267,8 @@ class TestGraphSharePath:
 
     @pytest.mark.asyncio
     async def test_points_each_actor_at_the_remedy_that_actually_applies_to_it(self):
-        # An agent identity gets Graph scopes from its blueprint, so that arm links the agent permission model. The
-        # app arm deliberately has no doc link: no permission grant would change the outcome, so pointing at a
-        # permissions doc would advise a fix that does not work.
-        rec = _Recorder([200, 200])
+        # An agentic user gets Graph scopes from inheritable permissions or a direct grant, so its error links the docs.
+        rec = _Recorder([200])
 
         with pytest.raises(FileCredentialError) as agentic_err:
             async with open_file_stream(
@@ -279,14 +278,7 @@ class TestGraphSharePath:
             ):
                 pass
 
-        with pytest.raises(FileCredentialError) as app_err:
-            async with open_file_stream(
-                _target(content_url=CONTENT_URL), client=rec.client, credential=_credential("app", None)
-            ):
-                pass
-
         assert "learn.microsoft.com/entra/agent-id" in str(agentic_err.value)
-        assert "not supported via the SDK" in str(app_err.value)
 
     @pytest.mark.asyncio
     async def test_fails_open_on_a_token_that_is_not_a_decodable_jwt(self):
@@ -294,7 +286,7 @@ class TestGraphSharePath:
         rec = _Recorder([200])
 
         async with open_file_stream(
-            _target(content_url=CONTENT_URL), client=rec.client, credential=_credential(token="not-a-jwt")
+            _target(content_url=CONTENT_URL), client=rec.client, credential=_credential("agentic_user", "not-a-jwt")
         ):
             pass
 
@@ -369,8 +361,6 @@ class TestGraphRouteOutsidePersonalScope:
 
     @pytest.mark.asyncio
     async def test_reports_the_scope_not_a_missing_credential_when_no_credential_exists(self):
-        # In `personal` the same file fails as a credential problem. Here no identity could open the route, so naming a
-        # credential would send the reader after the wrong fix.
         rec = _Recorder([200])
 
         with pytest.raises(FileScopeNotSupportedError):
@@ -380,29 +370,15 @@ class TestGraphRouteOutsidePersonalScope:
         assert len(rec.calls) == 0
 
     @pytest.mark.asyncio
-    async def test_keeps_the_scope_error_for_a_file_carrying_a_download_url_even_for_an_agentic_user(self):
-        # Graph is never substituted for a URL the platform supplied, and the pre-authorized route is unvalidated
-        # outside `personal`.
+    @pytest.mark.parametrize("content_url", [CONTENT_URL, None])
+    async def test_stays_closed_in_a_scope_it_does_not_recognize_even_for_an_agentic_user(
+        self, content_url: Optional[str]
+    ):
         rec = _Recorder([200])
 
         with pytest.raises(FileScopeNotSupportedError) as err:
             async with open_file_stream(
-                _target(scope="groupChat", download_url=DOWNLOAD_URL, content_url=CONTENT_URL),
-                client=rec.client,
-                credential=_credential("agentic_user", AGENTIC_JWT),
-            ):
-                pass
-
-        assert err.value.scope == "groupChat"
-        assert len(rec.calls) == 0
-
-    @pytest.mark.asyncio
-    async def test_stays_closed_in_a_scope_it_does_not_recognize_even_for_an_agentic_user(self):
-        rec = _Recorder([200])
-
-        with pytest.raises(FileScopeNotSupportedError) as err:
-            async with open_file_stream(
-                _target(scope="meeting", content_url=CONTENT_URL),
+                _target(scope="meeting", content_url=content_url),
                 client=rec.client,
                 credential=_credential("agentic_user", AGENTIC_JWT),
             ):
@@ -419,7 +395,7 @@ class TestExpiredUrl:
 
         with pytest.raises(FileUrlExpiredError):
             async with open_file_stream(
-                _target(download_url=DOWNLOAD_URL), client=rec.client, credential=_credential()
+                _target(download_url=_expired_download_url()), client=rec.client, credential=_credential()
             ):
                 pass
 
@@ -432,7 +408,7 @@ class TestExpiredUrl:
 
         with pytest.raises(FileUrlExpiredError):
             async with open_file_stream(
-                _target(download_url=DOWNLOAD_URL, content_url=CONTENT_URL),
+                _target(download_url=_expired_download_url(), content_url=CONTENT_URL),
                 client=rec.client,
                 credential=_credential(token=None),
             ):
@@ -445,17 +421,17 @@ class TestExpiredUrl:
         # An Entra or network failure during acquisition must not overwrite the more specific error the caller
         # already holds.
         rec = _Recorder([401])
-
-        async def broken() -> Optional[str]:
-            raise RuntimeError("AADSTS50034: tenant unreachable")
+        broken = AsyncMock(side_effect=RuntimeError("AADSTS50034: tenant unreachable"))
 
         with pytest.raises(FileUrlExpiredError):
             async with open_file_stream(
-                _target(download_url=DOWNLOAD_URL, content_url=CONTENT_URL),
+                _target(download_url=_expired_download_url(), content_url=CONTENT_URL),
                 client=rec.client,
-                credential=GraphCredential(actor="app", token=broken),
+                sharepoint_credential=SharePointCredential(token=broken, conversation_tenant_id="tenant-1"),
             ):
                 pass
+
+        broken.assert_awaited_once()
 
 
 class _RedirectRecorder:
@@ -554,11 +530,11 @@ class TestRedirects:
         # (fetch, which defaults to "follow") and .NET (HttpClientHandler.AllowAutoRedirect, which defaults to true)
         # both follow without being asked, and this path used to be the one place across the three SDKs that did not.
         # Losing the flag does not hand the caller a redirect body: a 302 is not 2xx, so it would fall through to the
-        # `not response.is_success` arm and surface as "failed to download file: 302 Found", which reads like a
-        # server fault rather than a missing client option.
+        # error arm and raise `FileDownloadError` with reason `failed`, which reads like a server fault rather than a
+        # missing client option.
         #
         # Nothing is withheld across the hop on purpose here, unlike the cross-origin bearer case above: this request
-        # carries no Authorization header at all, because the pre-authorized URL embeds its own credential.
+        # carries no Authorization header at all, because no SharePoint credential is supplied.
         rec = _RedirectRecorder("https://contoso.sharepoint.com/blob/1")
 
         async with open_file_stream(
@@ -609,7 +585,7 @@ class TestSovereignHost:
         # The builder is unit-tested elsewhere; this pins that the configured root actually reaches the wire.
         rec = _Recorder([200])
         credential = GraphCredential(
-            actor="app", token=_resolve_to(APP_JWT), base_url_root="https://graph.microsoft.us"
+            actor="agentic_user", token=_resolve_to(AGENTIC_JWT), base_url_root="https://graph.microsoft.us"
         )
 
         async with open_file_stream(_target(content_url=CONTENT_URL), client=rec.client, credential=credential):
@@ -619,45 +595,97 @@ class TestSovereignHost:
         assert "graph.microsoft.com" not in str(rec.calls[0].url)
 
 
-class TestAgenticTurnCarryingAPreauthUrl:
+class TestAgenticUsersTurn:
     """
-    Guards an identity switch that cannot happen yet.
-
-    The agentic credential is reached only through the "no download_url" arm, and that arm fires for every agent solely
-    because the platform does not send agents a download_url. If that changes, the bytes still arrive and nothing
-    raises, but they are fetched unauthenticated, so the only trace of the identity switch is in someone's audit log.
-    These tests are the only thing keeping the warning alive, since no real activity can reach the branch.
+    An agentic user's turn reads a file as that user, through Graph via its `content_url`, and never requests the bot's
+    SharePoint token, even when given one.
     """
 
     @pytest.mark.asyncio
-    async def test_warns_that_the_bytes_are_not_attributed_to_the_agentic_user(self, caplog):
+    @pytest.mark.parametrize("scope", ["personal", "groupChat", "channel"])
+    async def test_reads_the_file_through_graph_as_the_agentic_user_with_no_sharepoint_token(self, scope: str):
         rec = _Recorder([200])
+        sharepoint_token = AsyncMock(return_value=SHAREPOINT_TOKEN)
 
-        with caplog.at_level(logging.WARNING, logger="microsoft_teams.apps.files.download"):
+        async with open_file_stream(
+            _target(scope=scope, download_url=DOWNLOAD_URL, content_url=CONTENT_URL),
+            client=rec.client,
+            credential=_credential("agentic_user", AGENTIC_JWT),
+            sharepoint_credential=SharePointCredential(token=sharepoint_token, conversation_tenant_id="tenant-1"),
+        ) as opened:
+            assert opened.source_url != DOWNLOAD_URL
+
+        assert len(rec.calls) == 1
+        assert f"/shares/{encode_sharing_url(CONTENT_URL)}/driveItem/content" in str(rec.calls[0].url)
+        assert AGENTIC_JWT in str(rec.auth_of(0))
+        sharepoint_token.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("scope", ["personal", "groupChat", "channel"])
+    @pytest.mark.parametrize("download_url", [DOWNLOAD_URL, None])
+    async def test_refuses_a_file_with_no_content_url_before_any_request(self, scope: str, download_url: Optional[str]):
+        # One error in every scope the route is open in. The `download_url` is never used instead.
+        rec = _Recorder([200])
+        sharepoint_token = AsyncMock(return_value=SHAREPOINT_TOKEN)
+
+        with pytest.raises(RuntimeError) as err:
             async with open_file_stream(
-                _target(download_url=DOWNLOAD_URL, content_url=CONTENT_URL),
+                _target(scope=scope, download_url=download_url),
                 client=rec.client,
                 credential=_credential("agentic_user", AGENTIC_JWT),
+                sharepoint_credential=SharePointCredential(token=sharepoint_token, conversation_tenant_id="tenant-1"),
             ):
                 pass
 
-        warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
-        assert len(warnings) == 1
-        assert "not attributed to the agentic user" in warnings[0]
+        assert type(err.value) is RuntimeError
+        assert str(err.value) == "cannot download file: no content URL is available"
+        assert len(rec.calls) == 0
+        sharepoint_token.assert_not_called()
+
+
+class TestBotTurnWithADownloadUrl:
+    @pytest.mark.asyncio
+    async def test_reads_a_personal_file_from_the_download_url_with_the_sharepoint_token_not_through_graph(self):
+        rec = _Recorder([200])
+        sharepoint_token = AsyncMock(return_value=SHAREPOINT_TOKEN)
+
+        async with open_file_stream(
+            _target(download_url=DOWNLOAD_URL, content_url=CONTENT_URL),
+            client=rec.client,
+            credential=_credential(),
+            sharepoint_credential=SharePointCredential(token=sharepoint_token, conversation_tenant_id="tenant-1"),
+        ):
+            pass
+
+        assert len(rec.calls) == 1
+        assert str(rec.calls[0].url) == DOWNLOAD_URL
+        assert rec.auth_of(0) == f"Bearer {SHAREPOINT_TOKEN}"
+        sharepoint_token.assert_awaited_once()
+
+
+class TestBotTurnWithOnlyAContentUrl:
+    """Any turn that isn't an agentic user's reads a personal file from its `download_url`, never through Graph."""
 
     @pytest.mark.asyncio
-    async def test_stays_silent_for_the_app_credential(self, caplog):
+    @pytest.mark.parametrize("actor", [None, "app"])
+    async def test_refuses_a_personal_file_with_no_download_url_before_any_request(self, actor: Optional[FileActor]):
         rec = _Recorder([200])
+        credential = _credential(actor, APP_JWT) if actor else None
+        sharepoint_token = AsyncMock(return_value=SHAREPOINT_TOKEN)
 
-        with caplog.at_level(logging.WARNING, logger="microsoft_teams.apps.files.download"):
+        with pytest.raises(RuntimeError) as err:
             async with open_file_stream(
-                _target(download_url=DOWNLOAD_URL, content_url=CONTENT_URL),
+                _target(content_url=CONTENT_URL),
                 client=rec.client,
-                credential=_credential(),
+                credential=credential,
+                sharepoint_credential=SharePointCredential(token=sharepoint_token),
             ):
                 pass
 
-        assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == []
+        assert type(err.value) is RuntimeError
+        assert str(err.value) == "cannot download file: no download URL is available"
+        assert len(rec.calls) == 0
+        sharepoint_token.assert_not_awaited()
 
 
 class TestErrorBodyBounding:
@@ -680,7 +708,7 @@ class TestErrorBodyBounding:
 
         with pytest.raises(FileAccessError) as err:
             async with open_file_stream(
-                _target(content_url=CONTENT_URL), client=client, credential=_credential(token=AGENTIC_JWT)
+                _target(content_url=CONTENT_URL), client=client, credential=_credential("agentic_user", AGENTIC_JWT)
             ):
                 pass
 
@@ -760,3 +788,24 @@ class TestRedirectSafety:
                 pass
 
         assert len(rec.calls) == 3
+
+    @pytest.mark.asyncio
+    async def test_reads_the_file_reached_on_the_last_allowed_redirect(self):
+        rec = _RedirectRecorder("https://storage.example/bytes")
+
+        async with open_file_stream(_target(download_url=DOWNLOAD_URL), client=rec.client(max_redirects=1)) as opened:
+            chunks = [chunk async for chunk in opened.chunks]
+
+        assert b"".join(chunks) == b"bytes"
+        assert len(rec.calls) == 2
+
+    @pytest.mark.asyncio
+    async def test_reads_a_file_served_directly_when_no_redirects_are_allowed(self):
+        client = httpx2.AsyncClient(
+            transport=httpx2.MockTransport(lambda _: httpx2.Response(200, content=b"bytes")), max_redirects=0
+        )
+
+        async with open_file_stream(_target(download_url=DOWNLOAD_URL), client=client) as opened:
+            chunks = [chunk async for chunk in opened.chunks]
+
+        assert b"".join(chunks) == b"bytes"

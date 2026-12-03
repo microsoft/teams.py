@@ -133,7 +133,7 @@ def prepare_analysis(user_text: str, files: List[AnalyzableFile]) -> AnalysisReq
                     "type": "image_url",
                     "image_url": {
                         # FILE RECEIVE: the downloaded bytes are sent inline instead of handing the model the
-                        # pre-authorized `tempauth` download URL, which is a short-lived credential.
+                        # file's download URL, which can carry a short-lived credential.
                         "url": _to_data_uri(downloaded.bytes, _base_content_type(downloaded.content_type)),
                         "detail": "auto",
                     },

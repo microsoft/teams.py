@@ -24,6 +24,7 @@ from microsoft_teams.apps import (
     create_agent365_scope,
 )
 from microsoft_teams.apps.diagnostics._helpers import (
+    entra_error_code_of,
     get_meter,
     get_tracer,
     record_activity_received,
@@ -66,7 +67,17 @@ def test_public_telemetry_names_are_exported():
 def test_runtime_instrumentation_names_stay_internal():
     private_groups = [
         "APP_ATTRIBUTE_NAMES",
+        "APP_AUTH_CERTIFICATE_SOURCES",
+        "APP_AUTH_CREDENTIAL_KINDS",
+        "APP_AUTH_CREDENTIAL_USES",
+        "APP_AUTH_FLOWS",
+        "APP_AUTH_TENANT_SOURCES",
+        "APP_AUTH_TOKEN_RESULTS",
         "AGENT365_BAGGAGE_KEYS",
+        "APP_FILES_DOWNLOAD_ERROR_REASONS",
+        "APP_FILES_DOWNLOAD_NO_TOKEN_REASONS",
+        "APP_FILES_DOWNLOAD_TOKENS",
+        "APP_FILES_DOWNLOAD_URL_EXPIRED",
         "APP_HANDLER_DISPATCHES",
         "APP_METRIC_NAMES",
         "APP_OAUTH_ERROR_TYPES",
@@ -349,6 +360,21 @@ def test_record_exception_marks_span_error():
     status = span.set_status.call_args.args[0]
     assert status.status_code == StatusCode.ERROR
     assert status.description == "boom"
+
+
+@pytest.mark.parametrize(
+    "depth,code",
+    [(5, "AADSTS700016"), (6, None)],
+    ids=["on the fifth error", "only on the sixth error"],
+)
+def test_entra_error_code_of_reads_the_first_five_errors_of_a_cause_chain(depth: int, code: str | None):
+    error: BaseException = RuntimeError("AADSTS700016: Application not found in the directory.")
+    for _ in range(depth - 1):
+        wrapper = RuntimeError("couldn't get a token")
+        wrapper.__cause__ = error
+        error = wrapper
+
+    assert entra_error_code_of(error) == code
 
 
 def _agent365_activity():

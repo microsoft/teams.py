@@ -5,6 +5,9 @@ Licensed under the MIT License.
 
 # pyright: basic
 
+import base64
+import json
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
@@ -12,9 +15,15 @@ from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 import httpx2
 import pytest
 from microsoft_teams.apps.files import IncomingFile
-from microsoft_teams.apps.files.errors import FileScopeNotSupportedError, FileUrlExpiredError
+from microsoft_teams.apps.files.errors import FileDownloadError, FileScopeNotSupportedError, FileUrlExpiredError
 
 DOWNLOAD_URL = "https://download.example/notes.txt?tempauth=abc"
+
+
+def _expired_download_url() -> str:
+    """A pre-authorized URL whose grant expired an hour ago."""
+    claims = base64.urlsafe_b64encode(json.dumps({"exp": int(time.time()) - 3600}).encode()).decode().rstrip("=")
+    return f"https://download.example/notes.txt?tempauth=x.{claims}.x"
 
 
 def _json_body(text: str, headers: Optional[Dict[str, str]] = None) -> httpx2.Response:
@@ -83,18 +92,20 @@ class TestTextReader:
 
 class TestExpiredDownloadUrl:
     async def test_raises_first_fetch_when_the_first_fetch_is_unauthorized(self) -> None:
-        async with _personal_file([httpx2.Response(401)]) as (file, _):
+        async with _personal_file([httpx2.Response(401)], download_url=_expired_download_url()) as (file, _):
             with pytest.raises(FileUrlExpiredError) as error:
                 await file.download()
             assert error.value.reason == "first_fetch"
 
     async def test_treats_403_the_same_as_401(self) -> None:
-        async with _personal_file([httpx2.Response(403)]) as (file, _):
+        async with _personal_file([httpx2.Response(403)], download_url=_expired_download_url()) as (file, _):
             with pytest.raises(FileUrlExpiredError):
                 await file.download()
 
     async def test_raises_reread_when_a_later_fetch_lapses_after_success(self) -> None:
-        async with _personal_file([_json_body("first read ok"), httpx2.Response(401)]) as (file, _):
+        async with _personal_file(
+            [_json_body("first read ok"), httpx2.Response(401)], download_url=_expired_download_url()
+        ) as (file, _):
             assert (await file.download()).text() == "first read ok"
             with pytest.raises(FileUrlExpiredError) as error:
                 await file.download()
@@ -131,7 +142,7 @@ class TestDownloadFailures:
 
     async def test_raises_on_a_non_auth_error_response(self) -> None:
         async with _personal_file([httpx2.Response(500)]) as (file, _):
-            with pytest.raises(RuntimeError, match="failed to download file: 500"):
+            with pytest.raises(FileDownloadError, match=r"cannot download file: the request failed \(status 500\)"):
                 await file.download()
 
 
