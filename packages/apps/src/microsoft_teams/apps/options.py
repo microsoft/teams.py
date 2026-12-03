@@ -24,6 +24,7 @@ from .socket_mode import SocketModeOptions
 from .state import StateOptions
 
 DANGEROUSLY_ALLOW_UNAUTHENTICATED_REQUESTS_ENV_VAR = "DANGEROUSLY_ALLOW_UNAUTHENTICATED_REQUESTS"
+SEND_X5C_ENV_VAR = "SEND_X5C"
 _TRUE_ENV_VALUES = {"1", "true", "yes", "on"}
 _FALSE_ENV_VALUES = {"0", "false", "no", "off"}
 
@@ -64,7 +65,31 @@ class AppOptions(TypedDict, total=False):
     client_id: Optional[str]
     """The client ID of the app registration."""
     client_secret: Optional[str]
-    """The client secret. If provided with client_id, uses ClientCredentials auth."""
+    """The client secret. If provided with client_id, uses ClientCredentials auth.
+
+    File downloads never send it, or a token issued for it, to SharePoint. SharePoint doesn't support tokens
+    issued for a client secret for file downloads. Inline images are read with the bot's usual Bot API token.
+    To download files users share in personal chats, also set client_certificate_path,
+    client_certificate_base64, managed_identity_client_id or token."""
+    client_certificate_path: Optional[str]
+    """Path to a PEM or PFX (PKCS#12) file holding the app's certificate and its private key.
+    The format is detected from the content. The key may be encrypted; set client_certificate_password.
+    Uses the CLIENT_CERTIFICATE_PATH environment variable if not provided.
+
+    Only used for the SharePoint tokens the file download helpers send, and only when
+    managed_identity_client_id isn't set. It isn't used for the bot's other tokens, including the ones
+    get_app_token returns."""
+    client_certificate_password: Optional[str]
+    """The password of an encrypted PEM private key or of a PFX file.
+    Uses the CLIENT_CERTIFICATE_PASSWORD environment variable if not provided."""
+    client_certificate_base64: Optional[str]
+    """A base64-encoded PFX (PKCS#12) file, for example from an App Service Key Vault reference.
+    Uses the CLIENT_CERTIFICATE_BASE64 environment variable if not provided.
+
+    Used like client_certificate_path, which wins when both are set."""
+    send_x5c: Optional[bool]
+    """Whether to send the certificate chain (x5c) with each token request. Defaults to False.
+    Uses the SEND_X5C environment variable (true/false, 1/0, yes/no or on/off) if not provided."""
     tenant_id: Optional[str]
     """The tenant ID. Required for single-tenant apps."""
     application_id_uri: Optional[str]
@@ -72,7 +97,13 @@ class AppOptions(TypedDict, total=False):
     Matches webApplicationInfo.resource in the app manifest."""
     # Custom token provider function
     token: Optional[TokenProvider]
-    """Custom token provider function. If provided with client_id (no client_secret), uses TokenCredentials."""
+    """Custom token provider function. If provided with client_id (no client_secret), uses TokenCredentials.
+
+    The file download helpers also use it for SharePoint tokens, unless managed_identity_client_id or a
+    certificate is set. SharePoint doesn't support tokens issued for a client secret for file downloads, so those
+    must come from a certificate or federated identity credential, for the scope and tenant passed in.
+
+    It must return a token for the scope it's given, because the SDK sends that token to the scope's host."""
 
     # Managed identity configuration (used when client_id provided without client_secret or token)
     managed_identity_client_id: Optional[str]
@@ -81,6 +112,9 @@ class AppOptions(TypedDict, total=False):
     Set to "system" for system-assigned managed identity (triggers Federated Identity Credentials).
     If set to a different client ID than client_id, triggers Federated Identity Credentials with user-assigned MI.
     If not set or equals client_id, uses direct managed identity (no federation).
+
+    The file download helpers also use it for SharePoint tokens, even when client_secret is set. They use
+    it ahead of a certificate and token, so when it's set, those aren't used for file downloads.
     """
 
     # HTTP client
@@ -218,20 +252,45 @@ class InternalAppOptions:
     client_id: Optional[str] = None
     """The client ID of the app registration."""
     client_secret: Optional[str] = None
-    """The client secret. If provided with client_id, uses ClientCredentials auth."""
+    """The client secret. If provided with client_id, uses ClientCredentials auth.
+
+    File downloads never send it, or a token issued for it, to SharePoint. SharePoint doesn't support tokens
+    issued for a client secret for file downloads. Inline images are read with the bot's usual Bot API token."""
+    client_certificate_path: Optional[str] = None
+    """Path to a PEM or PFX (PKCS#12) file holding the app's certificate and its private key.
+    The format is detected from the content. The key may be encrypted; set client_certificate_password.
+
+    Only used for the SharePoint tokens the file download helpers send, and only when
+    managed_identity_client_id isn't set. It isn't used for the bot's other tokens, including the ones
+    get_app_token returns."""
+    client_certificate_password: Optional[str] = field(default=None, repr=False)
+    """The password of an encrypted PEM private key or of a PFX file."""
+    client_certificate_base64: Optional[str] = field(default=None, repr=False)
+    """A base64-encoded PFX (PKCS#12) file, for example from an App Service Key Vault reference.
+
+    Used like client_certificate_path, which wins when both are set."""
+    send_x5c: Optional[bool] = None
+    """Whether to send the certificate chain (x5c) with each token request. Defaults to False."""
     tenant_id: Optional[str] = None
     """The tenant ID. Required for single-tenant apps."""
     application_id_uri: Optional[str] = None
     """Application ID URI from the Azure portal. Used for user authentication.
     Matches webApplicationInfo.resource in the app manifest."""
     token: Optional[TokenProvider] = None
-    """Custom token provider function. If provided with client_id (no client_secret), uses TokenCredentials."""
+    """Custom token provider function. If provided with client_id (no client_secret), uses TokenCredentials.
+
+    The file download helpers also use it for SharePoint tokens, unless managed_identity_client_id or a
+    certificate is set. It must return a token for the scope it's given, because the SDK sends that token to the
+    scope's host."""
     managed_identity_client_id: Optional[str] = None
     """
     The managed identity client ID for user-assigned managed identity.
     Set to "system" for system-assigned managed identity (triggers Federated Identity Credentials).
     If set to a different client ID than client_id, triggers Federated Identity Credentials with user-assigned MI.
     If not set or equals client_id, uses direct managed identity (no federation).
+
+    The file download helpers also use it for SharePoint tokens, even when client_secret is set. They use
+    it ahead of a certificate and token, so when it's set, those aren't used for file downloads.
     """
     storage: Optional[Storage[str, Any]] = None
     state: Optional[Union[bool, StateOptions]] = None
@@ -291,6 +350,9 @@ class InternalAppOptions:
                     _parse_bool_env_var(DANGEROUSLY_ALLOW_UNAUTHENTICATED_REQUESTS_ENV_VAR) or False
                 )
         kwargs["dangerously_allow_unauthenticated_requests"] = dangerously_allow_unauthenticated_requests
+
+        if kwargs.get("send_x5c") is None:
+            kwargs["send_x5c"] = _parse_bool_env_var(SEND_X5C_ENV_VAR)
 
         # Resolve whether to eagerly fetch the user's OAuth token on every inbound activity
         # (used only to populate ctx.is_signed_in / ctx.user_token / ctx.user_graph).

@@ -17,7 +17,15 @@ from microsoft_teams.api import (
 )
 from pydantic import ValidationError
 
-from .download import BotApiCredential, GraphCredential, is_graph_route_open, is_under_service_url
+from .download import (
+    BotApiCredential,
+    GraphCredential,
+    SharePointCredential,
+    is_agentic_turn,
+    is_agentic_user_scope,
+    is_teams_turn,
+    is_under_service_url,
+)
 from .incoming_file import IncomingFile
 from .inline_image import (
     format_from_content_type,
@@ -37,8 +45,9 @@ class FilesAccessor:
 
     "Files" is a filter over the raw `ctx.activity.attachments` array. Uploaded files arrive as attachments where
     `content_type` is `file.download.info`, carrying file metadata rather than the bytes themselves. The metadata
-    names where the bytes live: a pre-authorized `download_url` when the platform issues one, otherwise a
-    `content_url` that locates the item so Graph can resolve it. What matters is how the content arrived, not the
+    names where the bytes live: a `download_url`, a `content_url` that locates the item so Graph can resolve it, or
+    both. On an agentic user's turn, a file is read through Graph via its `content_url`. On any other turn, it is read
+    from its `download_url`, so a file without one is not listed. What matters is how the content arrived, not the
     file's MIME type, so any file type (pdf, docx, png, etc.) sent as an uploaded file is listed.
 
     Images pasted inline into the message are included, with `IncomingFile.attachment_style` set to `inlineImage`. An
@@ -53,8 +62,9 @@ class FilesAccessor:
 
     The optional `client` is the app's shared `httpx2.AsyncClient`, threaded into every `IncomingFile` so downloads
     reuse one connection pool instead of building and tearing down a client per file. It is the raw client rather
-    than the SDK's wrapper on purpose: a download URL embeds its own `tempauth` credential, so the request must not
-    pick up the bot's `Authorization` header. When omitted, each download creates and closes its own client.
+    than the SDK's wrapper on purpose: a download URL must be sent only the token chosen for it, or none, so the
+    request must not pick up the bot's `Authorization` header. When omitted, each download creates and closes its own
+    client.
     """
 
     def __init__(
@@ -63,11 +73,13 @@ class FilesAccessor:
         client: Optional[httpx2.AsyncClient] = None,
         credential: Optional[GraphCredential] = None,
         bot_api_credential: Optional[BotApiCredential] = None,
+        sharepoint_credential: Optional[SharePointCredential] = None,
     ) -> None:
         self._activity = activity
         self._client = client
         self._credential = credential
         self._bot_api_credential = bot_api_credential
+        self._sharepoint_credential = sharepoint_credential
 
     async def list(self, *, attachment_style: Optional[AttachmentStyle] = None) -> list[IncomingFile]:
         """
@@ -203,21 +215,20 @@ class FilesAccessor:
         content_url = attachment.content_url
         name = attachment.name
 
-        # `download_url` is fetched directly. A `content_url` without one is the agentic user case and resolves
-        # through Graph, only where `is_graph_route_open` allows: the dispatcher applies the same check, so a handle
-        # surfaced here cannot then fail at `download()` on scope. The `download_url` branch keeps its existing scope
-        # behavior.
-        # The Agentic User shape: `content` that parsed and declares no `download_url` at all. Content that failed to
-        # parse, or that declares a `download_url` too malformed to use, is a broken attachment rather than an agentic
-        # one. Both are excluded from the Graph route because both were skipped before it existed, and resolving one
-        # would spend a Graph credential on a payload the SDK has already judged untrustworthy.
-        raw_content: object = attachment.content
-        declares_download_url = isinstance(raw_content, dict) and "downloadUrl" in cast("dict[str, Any]", raw_content)
-        is_agentic_shape = content is not None and not declares_download_url
-
+        # On an agentic user's turn a file is read through Graph via its `content_url`, so it is listed only where
+        # `is_agentic_user_scope` allows: the dispatcher applies the same check, so a handle surfaced here cannot then
+        # fail at `download()` on scope. Content that failed to parse is skipped: it is a broken attachment, and
+        # resolving it would spend a Graph credential on a payload the SDK has already judged untrustworthy.
+        #
+        # On any other turn a file is read from its `download_url`, so it is listed only when it has one. That branch
+        # keeps its existing scope behavior.
         actor = self._credential.actor if self._credential else None
         has_locator = bool(download_url or content_url)
-        can_fetch = bool(download_url) or (is_graph_route_open(scope, actor) and is_agentic_shape and bool(content_url))
+
+        if actor == "agentic_user":
+            can_fetch = content is not None and bool(content_url) and is_agentic_user_scope(scope)
+        else:
+            can_fetch = bool(download_url)
 
         if not can_fetch or not name:
             # Split by cause: a malformed attachment is a real defect, while an out-of-scope file is expected noise.
@@ -227,7 +238,7 @@ class FilesAccessor:
             else:
                 logger.debug(
                     f"skipping file.download.info attachment at index {index}; "
-                    f"'{scope}' scope files are not fetchable yet"
+                    f"it is not fetchable on this turn in '{scope}' scope"
                 )
             return None
 
@@ -245,8 +256,12 @@ class FilesAccessor:
             content_url=content_url,
             raw=attachment,
             download_url=download_url,
+            tenant_id=content.tenant_id if content else None,
             client=self._client,
             credential=self._credential,
+            sharepoint_credential=self._sharepoint_credential,
+            agentic_turn=is_agentic_turn(self._activity.recipient),
+            teams_turn=is_teams_turn(self._activity.channel_id),
         )
 
     def _coerce_content(self, content: object, index: int) -> Optional[FileDownloadInfo]:
@@ -255,9 +270,8 @@ class FilesAccessor:
             return content
         if isinstance(content, dict):
             # Wrong-typed fields are dropped one at a time rather than rejecting the whole object. `unique_id` and
-            # `file_type` are metadata, so failing on one of them would drop a usable `download_url` and route a
-            # traditional bot's file through Graph, which then fails reporting a consent problem that was never the
-            # cause.
+            # `file_type` are metadata, so failing on one of them would drop a usable `download_url` and leave a
+            # bot's file unreadable.
             narrowed = {
                 key: value
                 for key, value in cast("dict[str, Any]", content).items()

@@ -6,8 +6,9 @@ Licensed under the MIT License.
 import asyncio
 import logging
 from inspect import isawaitable
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Union
 
+import jwt
 import requests
 from microsoft_teams.api import (
     ClientCredentials,
@@ -31,11 +32,120 @@ from msal import (
     UserAssignedManagedIdentity,
 )
 
+from .auth._sharepoint import ClientSecretSharePointTokenError, is_sharepoint_scope
+from .client_certificate import (
+    CLIENT_CERTIFICATE_BASE64_SETTING,
+    CLIENT_CERTIFICATE_PATH_SETTING,
+    CertificateLoadError,
+    ClientCertificateCredentials,
+    LoadedCertificate,
+    certificate_setting_of,
+    load_certificate,
+)
+from .diagnostics._constants import (
+    APP_ATTRIBUTE_NAMES,
+    APP_AUTH_CERTIFICATE_SOURCES,
+    APP_AUTH_CREDENTIAL_KINDS,
+    APP_AUTH_CREDENTIAL_USES,
+)
+from .diagnostics._helpers import record_app_token_client_secret_sharepoint, record_configured_credentials
+
 DEFAULT_TENANT_FOR_GRAPH_TOKEN = "common"
 TOKEN_EXCHANGE_SCOPE = "api://AzureADTokenExchange/.default"
 AGENT_BOT_API_SCOPE = "https://botapi.skype.com/.default"
 
+MANAGED_IDENTITY_CLIENT_ID_SETTING = "managed_identity_client_id (MANAGED_IDENTITY_CLIENT_ID)"
+
+SHAREPOINT_CREDENTIAL_FIX = (
+    f"configure a certificate with {CLIENT_CERTIFICATE_PATH_SETTING} or {CLIENT_CERTIFICATE_BASE64_SETTING}, "
+    f"or a federated identity credential or a managed identity with {MANAGED_IDENTITY_CLIENT_ID_SETTING}"
+)
+
+NO_SHAREPOINT_CREDENTIAL_MESSAGE = (
+    "There's no credential for file downloads, because SharePoint doesn't support tokens issued for a "
+    "client secret for file downloads. Only pre-authorized download URLs are fetched, and other downloads fail. "
+    f"To fix this, {SHAREPOINT_CREDENTIAL_FIX}."
+)
+
+BOTH_CERTIFICATE_SETTINGS_MESSAGE = (
+    f"Both {CLIENT_CERTIFICATE_PATH_SETTING} and {CLIENT_CERTIFICATE_BASE64_SETTING} are set. "
+    f"Using {CLIENT_CERTIFICATE_PATH_SETTING}."
+)
+
+CERTIFICATE_FOR_SHAREPOINT_IMPACT = "File downloads won't get a token until this is fixed."
+
+CLIENT_SECRET_SHAREPOINT_TOKEN_MESSAGE = (
+    "The token function returned a SharePoint token issued for a client secret. SharePoint doesn't support tokens "
+    f"issued for a client secret for file downloads, so it isn't sent. To fix this, {SHAREPOINT_CREDENTIAL_FIX}. "
+    "File downloads then use it instead of the token function. Without one, only pre-authorized download URLs are "
+    "fetched, and other downloads fail."
+)
+
+APP_TOKEN_CLIENT_SECRET_SHAREPOINT_MESSAGE = (
+    "get_app_token returned a token issued for a client secret for a SharePoint scope. SharePoint doesn't support "
+    "tokens issued for a client secret for file downloads. To download a file, use the file helpers on ctx.files, "
+    "which get the SharePoint token with a certificate, a federated identity credential or a managed identity."
+)
+
+NO_TOKEN_RETURNED = "no token was returned"
+
+_LOGGABLE_TOKEN_FAILURE_KEYS = ("error", "error_description", "error_codes", "suberror", "trace_id", "correlation_id")
+
 logger = logging.getLogger(__name__)
+
+
+def _loggable_token_failure(token_res: dict[str, Any]) -> dict[str, Any]:
+    """An MSAL failure with only its error and ids, since it can still carry a refresh or ID token."""
+    return {key: token_res[key] for key in _LOGGABLE_TOKEN_FAILURE_KEYS if key in token_res}
+
+
+SharePointCredentials = Union[
+    TokenCredentials, ManagedIdentityCredentials, FederatedIdentityCredentials, ClientCertificateCredentials
+]
+"""
+The credentials the file download helpers can use for SharePoint tokens. Only these can be a certificate. Never a client
+secret, because SharePoint doesn't support tokens issued for a client secret for file downloads.
+"""
+
+
+def _client_auth_method_of(token: str) -> Optional[str]:
+    """
+    How a token's client authenticated. The SDK reads Entra's ``appidacr`` (or ``azpacr`` in v2 tokens) to tell
+    whether a token was issued for a client secret: "1" is a client secret, "2" a certificate or client assertion.
+    """
+    try:
+        claims: dict[str, Any] = jwt.decode(token, options={"verify_signature": False})
+    except jwt.PyJWTError:
+        return None
+
+    value = claims.get("appidacr")
+    if value is None:
+        value = claims.get("azpacr")
+    return value if isinstance(value, str) else None
+
+
+def _credential_kind_of(credentials: Optional[Union[Credentials, ClientCertificateCredentials]]) -> str:
+    """The kind of credential, as reported in telemetry."""
+    if credentials is None:
+        return APP_AUTH_CREDENTIAL_KINDS.none
+    if isinstance(credentials, ClientCredentials):
+        return APP_AUTH_CREDENTIAL_KINDS.client_secret
+    if isinstance(credentials, ClientCertificateCredentials):
+        return APP_AUTH_CREDENTIAL_KINDS.certificate
+    if isinstance(credentials, TokenCredentials):
+        return APP_AUTH_CREDENTIAL_KINDS.token_function
+    if isinstance(credentials, FederatedIdentityCredentials):
+        return APP_AUTH_CREDENTIAL_KINDS.federated_identity
+    return APP_AUTH_CREDENTIAL_KINDS.managed_identity
+
+
+def _certificate_source_of(
+    credentials: ClientCertificateCredentials, certificate: Optional[LoadedCertificate]
+) -> Optional[str]:
+    """Where the certificate comes from, for telemetry. A file's format is only known once it's loaded."""
+    if not credentials.client_certificate_path:
+        return APP_AUTH_CERTIFICATE_SOURCES.base64
+    return certificate.format if certificate is not None else None
 
 
 class TokenManager:
@@ -45,13 +155,99 @@ class TokenManager:
         self,
         credentials: Optional[Credentials],
         cloud: Optional[CloudEnvironment] = None,
+        *,
+        sharepoint_credentials: Optional[SharePointCredentials] = None,
     ):
+        """
+        Args:
+            credentials: The credentials used for the bot's tokens.
+            cloud: The cloud environment. Defaults to the public cloud.
+            sharepoint_credentials: The credentials the file download helpers use for SharePoint tokens. Never
+                a client secret, because SharePoint doesn't support tokens issued for a client secret for file
+                downloads. Defaults to ``credentials`` unless those are a client secret, in which case there are
+                none.
+        """
+        if sharepoint_credentials is None and not isinstance(credentials, ClientCredentials):
+            sharepoint_credentials = credentials
         self._credentials = credentials
         self._cloud = cloud or PUBLIC
         self._confidential_clients_by_tenant: dict[str, ConfidentialClientApplication] = {}
-        self._federated_identity_clients_by_tenant: dict[str, ConfidentialClientApplication] = {}
+        self._federated_identity_clients: dict[tuple[str, str, str, Optional[str]], ConfidentialClientApplication] = {}
         self._agentic_app_clients_by_tenant_and_app_id: dict[tuple[str, str], ConfidentialClientApplication] = {}
-        self._managed_identity_client: Optional[ManagedIdentityClient] = None
+        self._managed_identity_clients: dict[Optional[str], ManagedIdentityClient] = {}
+        self._sharepoint_credentials = sharepoint_credentials
+        self._client_certificate_clients_by_tenant: dict[str, ConfidentialClientApplication] = {}
+        self._client_certificate: Optional[LoadedCertificate] = None
+        self._logged_credentials = False
+        self._warned_download_without_sharepoint_token = False
+        self._warned_client_secret_sharepoint_token = False
+        self._warned_app_token_client_secret_sharepoint = False
+
+    @property
+    def sharepoint_credential_kind(self) -> str:
+        """The kind of credential the file download helpers use for SharePoint tokens, as reported in telemetry."""
+        return _credential_kind_of(self._sharepoint_credentials)
+
+    def log_credentials(self) -> None:
+        """
+        Log once which credentials the file download helpers use for SharePoint tokens.
+
+        Loads the certificate, if there is one, so a problem with it shows up at startup rather than on the first
+        download. That problem is logged as an error, in place of the line naming the credentials. Never raises.
+        """
+        if self._logged_credentials:
+            return
+        self._logged_credentials = True
+
+        if self._credentials is None:
+            return
+
+        try:
+            credentials = self._sharepoint_credentials
+            if isinstance(credentials, ClientCertificateCredentials):
+                if credentials.client_certificate_path and credentials.client_certificate_base64:
+                    logger.warning(BOTH_CERTIFICATE_SETTINGS_MESSAGE)
+                try:
+                    self._load_client_certificate(credentials)
+                except CertificateLoadError as error:
+                    logger.error(f"{error}. {CERTIFICATE_FOR_SHAREPOINT_IMPACT}")
+                    return
+
+            if credentials is None:
+                logger.warning(NO_SHAREPOINT_CREDENTIAL_MESSAGE)
+            else:
+                logger.info(f"Using {self._describe(credentials)} for file downloads.")
+        except Exception as error:
+            logger.debug(f"Couldn't log the credentials: {error}")
+
+    def record_configured_credentials(self) -> None:
+        """
+        Report the kinds of credential configured, for telemetry. Never a secret, a path or a thumbprint.
+
+        The app calls this when it initializes rather than when it's constructed, because apps often set up
+        OpenTelemetry after constructing the app. Never raises.
+        """
+        try:
+            sharepoint: dict[str, str] = {
+                APP_ATTRIBUTE_NAMES.auth_credential_use: APP_AUTH_CREDENTIAL_USES.sharepoint,
+                APP_ATTRIBUTE_NAMES.auth_credential_kind: _credential_kind_of(self._sharepoint_credentials),
+            }
+            if isinstance(self._sharepoint_credentials, ClientCertificateCredentials):
+                source = _certificate_source_of(self._sharepoint_credentials, self._client_certificate)
+                if source is not None:
+                    sharepoint[APP_ATTRIBUTE_NAMES.auth_certificate_source] = source
+
+            record_configured_credentials(
+                [
+                    {
+                        APP_ATTRIBUTE_NAMES.auth_credential_use: APP_AUTH_CREDENTIAL_USES.main,
+                        APP_ATTRIBUTE_NAMES.auth_credential_kind: _credential_kind_of(self._credentials),
+                    },
+                    sharepoint,
+                ]
+            )
+        except Exception as error:
+            logger.debug(f"Couldn't record the configured credentials: {error}")
 
     async def get_bot_token(self) -> Optional[TokenProtocol]:
         """Refresh the bot authentication token."""
@@ -69,11 +265,13 @@ class TokenManager:
         resolved_tenant_id = self._resolve_tenant_id(tenant_id, default_tenant_id or self._cloud.login_tenant)
         if resolved_tenant_id is None:
             raise ValueError("tenant_id is required to get an app token")
-        return await self._get_token(
+        token = await self._get_token(
             scope,
             tenant_id=resolved_tenant_id,
             caller_name=caller_name,
         )
+        self._note_client_secret_token_for_sharepoint(scope, token)
+        return token
 
     async def get_graph_token(self, tenant_id: Optional[str] = None) -> Optional[TokenProtocol]:
         """
@@ -91,6 +289,55 @@ class TokenManager:
             tenant_id=tenant_id,
             default_tenant_id=DEFAULT_TENANT_FOR_GRAPH_TOKEN,
         )
+
+    async def get_sharepoint_token(self, scope: str, tenant_id: Optional[str] = None) -> Optional[TokenProtocol]:
+        """
+        Get the app-only token the file download helpers send to SharePoint with a file's download URL. Nothing
+        else uses these credentials.
+
+        SharePoint doesn't support tokens issued for a client secret for file downloads, so this never uses one. It
+        uses the first that's set: a federated identity credential or managed identity in
+        ``managed_identity_client_id``, the certificate, the token function, or the bot's managed identity. That
+        holds even when a client secret is configured and used for other tokens.
+
+        When this fails, the download helpers fetch a pre-authorized URL without a token and stop any other download,
+        so the first failure is logged here as a warning before the error is raised or None returned.
+
+        Args:
+            scope: The scope to request, e.g. ``https://contoso.sharepoint.com/.default``.
+            tenant_id: The tenant to get the token in. Defaults to the SharePoint credentials' tenant, then the app's
+                credentials'.
+
+        Returns:
+            The token, or None when the app has no such credential or it returns no token.
+
+        Raises:
+            ClientSecretSharePointTokenError: The token function returned a token issued for a client secret. It
+                isn't returned, because SharePoint doesn't support tokens issued for a client secret for file
+                downloads.
+        """
+        credentials = self._sharepoint_credentials
+        if credentials is None:
+            return None
+
+        # The SharePoint credentials can be in another tenant than the app's credentials.
+        resolved_tenant_id = self._resolve_tenant_id(tenant_id or credentials.tenant_id, self._cloud.login_tenant)
+        if resolved_tenant_id is None:
+            raise ValueError("tenant_id is required to get a SharePoint token")
+
+        try:
+            token = await self._get_sharepoint_token_with(credentials, scope, resolved_tenant_id)
+        except ClientSecretSharePointTokenError:
+            # A secret's token already has its own warning.
+            raise
+        except Exception as error:
+            self._warn_download_without_token(credentials, str(error))
+            raise
+        if token is None:
+            self._warn_download_without_token(credentials, NO_TOKEN_RETURNED)
+            return None
+
+        return token
 
     async def get_agentic_user_token(
         self,
@@ -374,7 +621,15 @@ class TokenManager:
         self, credentials: FederatedIdentityCredentials, tenant_id: str
     ) -> ConfidentialClientApplication:
         """Get or create ConfidentialClientApplication for FederatedIdentityCredentials."""
-        cached_client = self._federated_identity_clients_by_tenant.get(tenant_id)
+        # Cached per tenant and identity. The SharePoint credentials can use a different app or managed identity
+        # from the app's credentials, and each must get tokens as itself.
+        key = (
+            tenant_id,
+            credentials.client_id,
+            credentials.managed_identity_type,
+            credentials.managed_identity_client_id,
+        )
+        cached_client = self._federated_identity_clients.get(key)
         if cached_client:
             return cached_client
 
@@ -383,7 +638,7 @@ class TokenManager:
             client_credential={"client_assertion": lambda: self._acquire_managed_identity_token_sync(credentials)},
             authority=f"{self._cloud.login_endpoint}/{tenant_id}",
         )
-        self._federated_identity_clients_by_tenant[tenant_id] = client
+        self._federated_identity_clients[key] = client
         return client
 
     def _get_agentic_app_client(
@@ -408,28 +663,162 @@ class TokenManager:
         self, credentials: ManagedIdentityCredentials | FederatedIdentityCredentials
     ) -> ManagedIdentityClient:
         """Get or create ManagedIdentityClient for ManagedIdentityCredentials or FederatedIdentityCredentials."""
-        # Check if client already exists in cache
-
-        # ManagedIdentityClient is tenant-agnostic, cache single instance
-        if self._managed_identity_client:
-            return self._managed_identity_client
-
-        # Determine managed identity type
+        # Determine managed identity type; None is the system-assigned managed identity
+        mi_client_id: Optional[str]
         if isinstance(credentials, FederatedIdentityCredentials):
             if credentials.managed_identity_type == "system":
-                managed_identity = SystemAssignedManagedIdentity()
+                mi_client_id = None
             else:  # "user"
                 mi_client_id = credentials.managed_identity_client_id or credentials.client_id
-                managed_identity = UserAssignedManagedIdentity(client_id=mi_client_id)
         else:  # ManagedIdentityCredentials
             # ManagedIdentityCredentials only supports user-assigned
-            managed_identity = UserAssignedManagedIdentity(client_id=credentials.client_id)
+            mi_client_id = credentials.client_id
 
-        self._managed_identity_client = ManagedIdentityClient(
+        # ManagedIdentityClient is tenant-agnostic, so one is cached per managed identity. The SharePoint credentials
+        # can use a different managed identity from the app's credentials, and each must get tokens as itself.
+        cached_client = self._managed_identity_clients.get(mi_client_id)
+        if cached_client:
+            return cached_client
+
+        managed_identity = (
+            UserAssignedManagedIdentity(client_id=mi_client_id) if mi_client_id else SystemAssignedManagedIdentity()
+        )
+        client = ManagedIdentityClient(
             managed_identity,
             http_client=requests.Session(),
         )
-        return self._managed_identity_client
+        self._managed_identity_clients[mi_client_id] = client
+        return client
 
     def _resolve_tenant_id(self, tenant_id: str | None, default_tenant_id: str | None) -> str | None:
         return tenant_id or (self._credentials.tenant_id if self._credentials else None) or default_tenant_id
+
+    def _note_client_secret_token_for_sharepoint(self, scope: str, token: Optional[TokenProtocol]) -> None:
+        """
+        Count, and warn once about, a token issued for a client secret that get_app_token returns for a
+        SharePoint scope, since SharePoint doesn't support these for file downloads. Only reads the token's claims,
+        so it adds no token request, certificate load or network call, and it never raises.
+        """
+        try:
+            if token is None or not is_sharepoint_scope(scope) or _client_auth_method_of(str(token)) != "1":
+                return
+
+            record_app_token_client_secret_sharepoint()
+            if not self._warned_app_token_client_secret_sharepoint:
+                self._warned_app_token_client_secret_sharepoint = True
+                logger.warning(APP_TOKEN_CLIENT_SECRET_SHAREPOINT_MESSAGE)
+        except Exception as error:
+            # Logging only. get_app_token returns the token whatever happens here.
+            logger.debug(f"Couldn't check the app token: {error}")
+
+    async def _get_sharepoint_token_with(
+        self, credentials: SharePointCredentials, scope: str, tenant_id: str
+    ) -> Optional[TokenProtocol]:
+        """
+        Get a SharePoint token with the given credentials. Only the SharePoint credentials come through here.
+        The bot's other tokens go through _get_token.
+
+        A token issued for a client secret is never returned, because SharePoint doesn't support tokens issued for a
+        client secret for file downloads: this warns once and raises ClientSecretSharePointTokenError instead.
+        """
+        token = await self._get_sharepoint_token_from(credentials, scope, tenant_id)
+
+        if token is not None and _client_auth_method_of(str(token)) == "1":
+            if not self._warned_client_secret_sharepoint_token:
+                self._warned_client_secret_sharepoint_token = True
+                logger.warning(CLIENT_SECRET_SHAREPOINT_TOKEN_MESSAGE)
+            raise ClientSecretSharePointTokenError()
+
+        return token
+
+    async def _get_sharepoint_token_from(
+        self, credentials: SharePointCredentials, scope: str, tenant_id: str
+    ) -> Optional[TokenProtocol]:
+        if isinstance(credentials, TokenCredentials):
+            return await self._get_token_with_token_provider(credentials, scope, tenant_id)
+
+        if isinstance(credentials, ManagedIdentityCredentials):
+            managed_identity_client = self._get_managed_identity_client(credentials)
+            resource = scope.removesuffix("/.default")
+            token_res: dict[str, Any] = await asyncio.to_thread(
+                lambda: managed_identity_client.acquire_token_for_client(resource=resource)
+            )
+            return self._sharepoint_token_from(token_res)
+
+        if isinstance(credentials, ClientCertificateCredentials):
+            client = self._get_client_certificate_client(credentials, tenant_id)
+        else:
+            client = self._get_federated_identity_client(credentials, tenant_id)
+        token_res = await asyncio.to_thread(lambda: client.acquire_token_for_client([scope]))
+        return self._sharepoint_token_from(token_res)
+
+    def _sharepoint_token_from(self, token_res: dict[str, Any]) -> TokenProtocol:
+        """
+        The token in an MSAL response. A failure is only logged at debug here, with its error and ids but no token.
+        The error raised includes Entra's description, so the one warning about it can say why.
+        """
+        access_token = token_res.get("access_token")
+        if access_token:
+            return JsonWebToken(access_token)
+
+        logger.debug(f"Couldn't get a SharePoint token: {_loggable_token_failure(token_res)}")
+        error = token_res.get("error", "Error retrieving token")
+        if isinstance(error, BaseException):
+            raise error
+        description = token_res.get("error_description", "Error retrieving token from MSAL")
+        raise ValueError(f"{error}: {description}")
+
+    def _warn_download_without_token(self, credentials: SharePointCredentials, reason: str) -> None:
+        if not self._warned_download_without_sharepoint_token:
+            self._warned_download_without_sharepoint_token = True
+            logger.warning(
+                f"A file download couldn't get a SharePoint token with {self._describe(credentials)}. "
+                f"Without one, only pre-authorized download URLs are fetched, and other downloads fail: {reason}"
+            )
+
+    def _describe(self, credentials: SharePointCredentials) -> str:
+        """The credentials as named in the logs. Never includes a secret."""
+        if isinstance(credentials, ClientCertificateCredentials):
+            return f"the certificate from {certificate_setting_of(credentials)}"
+        if isinstance(credentials, TokenCredentials):
+            return "the token function"
+        if isinstance(credentials, FederatedIdentityCredentials):
+            if credentials.managed_identity_type == "system":
+                return "a federated identity credential through the system-assigned managed identity"
+            managed_identity_client_id = credentials.managed_identity_client_id or credentials.client_id
+            return f"a federated identity credential through the managed identity {managed_identity_client_id}"
+        return f"the managed identity {credentials.client_id}"
+
+    def _get_client_certificate_client(
+        self, credentials: ClientCertificateCredentials, tenant_id: str
+    ) -> ConfidentialClientApplication:
+        """Get or create ConfidentialClientApplication for ClientCertificateCredentials."""
+        cached_client = self._client_certificate_clients_by_tenant.get(tenant_id)
+        if cached_client:
+            return cached_client
+
+        certificate = self._load_client_certificate(credentials)
+        # MSAL signs with RS256 and names the certificate by its SHA-1 thumbprint (x5t).
+        # Given public_certificate, it also sends the chain (x5c).
+        client_credential: dict[str, Any] = {
+            "private_key": certificate.private_key,
+            "thumbprint": certificate.thumbprint,
+        }
+        if credentials.send_x5c:
+            client_credential["public_certificate"] = certificate.chain
+        client: ConfidentialClientApplication = ConfidentialClientApplication(
+            credentials.client_id,
+            client_credential=client_credential,
+            authority=f"{self._cloud.login_endpoint}/{tenant_id}",
+        )
+        self._client_certificate_clients_by_tenant[tenant_id] = client
+        return client
+
+    def _load_client_certificate(self, credentials: ClientCertificateCredentials) -> LoadedCertificate:
+        """
+        Load the certificate the first time it's needed, and keep it once it loads.
+        A failure isn't kept, so the next token request tries again.
+        """
+        if self._client_certificate is None:
+            self._client_certificate = load_certificate(credentials)
+        return self._client_certificate

@@ -16,6 +16,7 @@ from .download import (
     FileFetchTarget,
     GraphCredential,
     OpenedFileStream,
+    SharePointCredential,
     collect_stream,
     open_file_stream,
 )
@@ -114,10 +115,24 @@ class IncomingFile:
         raw: Any = None,
         inline_image_base_name: Optional[str] = None,
         download_url: Optional[str] = None,
+        tenant_id: Optional[str] = None,
         client: Optional[httpx2.AsyncClient] = None,
         credential: Optional[GraphCredential] = None,
         bot_api_credential: Optional[BotApiCredential] = None,
+        sharepoint_credential: Optional[SharePointCredential] = None,
+        agentic_turn: bool = False,
+        teams_turn: bool = True,
     ) -> None:
+        """
+        `tenant_id` is the tenant the SharePoint token for `download_url` is acquired in. When absent, the
+        conversation's tenant on `sharepoint_credential` is used.
+        `sharepoint_credential` gets the SharePoint token for `download_url`: the bot's, or an agentic app instance's
+        own. When absent, only a pre-authorized `download_url` is fetched.
+        `agentic_turn` says the recipient is an agentic app instance or an agentic user, and `teams_turn` says the
+        activity is from Teams.
+        They only change the error raised when there's no `sharepoint_credential`; they never choose how the file is
+        fetched.
+        """
         self.name = name
         self.scope = scope
         self.source = source
@@ -129,9 +144,13 @@ class IncomingFile:
         self.raw = raw
         self._inline_image_base_name = inline_image_base_name
         self._download_url = download_url
+        self._tenant_id = tenant_id
         self._client = client
         self._credential = credential
         self._bot_api_credential = bot_api_credential
+        self._sharepoint_credential = sharepoint_credential
+        self._agentic_turn = agentic_turn
+        self._teams_turn = teams_turn
         self._prior_fetch_succeeded = False
 
     async def stream(self) -> AsyncIterator[bytes]:
@@ -208,6 +227,9 @@ class IncomingFile:
             client=self._client,
             credential=self._credential,
             bot_api_credential=self._bot_api_credential,
+            sharepoint_credential=self._sharepoint_credential,
+            agentic_turn=self._agentic_turn,
+            teams_turn=self._teams_turn,
         ) as opened:
             self._prior_fetch_succeeded = True
             yield opened
@@ -219,4 +241,5 @@ class IncomingFile:
             content_url=self.content_url,
             content_type=self.content_type,
             attachment_style=self.attachment_style,
+            tenant_id=self._tenant_id,
         )
