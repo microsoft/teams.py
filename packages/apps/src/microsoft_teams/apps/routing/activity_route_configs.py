@@ -107,6 +107,12 @@ class ActivityConfig:
     is_invoke: bool = False
     """Whether this config is for an invoke activity. Defaults to False."""
 
+    priority: int = 2
+    """How specific the selector is. When several handlers match an activity, handlers of more
+    specific routes run first: 0 for ``activity``, 1 for an activity type (``message``, ``invoke``),
+    2 for a kind of that type (``edit_message``, ``card.action``) and 3 for a narrower kind
+    (``message.submit.feedback``). Defaults to 2."""
+
 
 ACTIVITY_ROUTES: Dict[str, ActivityConfig] = {
     # Message Activities
@@ -116,6 +122,7 @@ ACTIVITY_ROUTES: Dict[str, ActivityConfig] = {
         input_model=MessageActivity,
         selector=lambda activity: isinstance(activity, MessageActivity),
         output_model=None,
+        priority=1,
     ),
     "message_delete": ActivityConfig(
         name="message_delete",
@@ -123,6 +130,7 @@ ACTIVITY_ROUTES: Dict[str, ActivityConfig] = {
         input_model=MessageDeleteActivity,
         selector=lambda activity: isinstance(activity, MessageDeleteActivity),
         output_model=None,
+        priority=1,
     ),
     "soft_delete_message": ActivityConfig(
         name="soft_delete_message",
@@ -138,6 +146,7 @@ ACTIVITY_ROUTES: Dict[str, ActivityConfig] = {
         input_model=MessageReactionActivity,
         selector=lambda activity: isinstance(activity, MessageReactionActivity),
         output_model=None,
+        priority=1,
     ),
     "message_update": ActivityConfig(
         name="message_update",
@@ -145,6 +154,7 @@ ACTIVITY_ROUTES: Dict[str, ActivityConfig] = {
         input_model=MessageUpdateActivity,
         selector=lambda activity: isinstance(activity, MessageUpdateActivity),
         output_model=None,
+        priority=1,
     ),
     "undelete_message": ActivityConfig(
         name="undelete_message",
@@ -169,6 +179,7 @@ ACTIVITY_ROUTES: Dict[str, ActivityConfig] = {
         input_model=CommandSendActivity,
         selector=lambda activity: isinstance(activity, CommandSendActivity),
         output_model=None,
+        priority=1,
     ),
     "command_result": ActivityConfig(
         name="command_result",
@@ -176,6 +187,7 @@ ACTIVITY_ROUTES: Dict[str, ActivityConfig] = {
         input_model=CommandResultActivity,
         selector=lambda activity: isinstance(activity, CommandResultActivity),
         output_model=None,
+        priority=1,
     ),
     # Conversation Activities
     "conversation_update": ActivityConfig(
@@ -184,6 +196,7 @@ ACTIVITY_ROUTES: Dict[str, ActivityConfig] = {
         input_model=ConversationUpdateActivity,
         selector=lambda activity: isinstance(activity, ConversationUpdateActivity),
         output_model=None,
+        priority=1,
     ),
     "channel_created": ActivityConfig(
         name="channel_created",
@@ -262,6 +275,7 @@ ACTIVITY_ROUTES: Dict[str, ActivityConfig] = {
         input_model="EventActivity",
         selector=lambda activity: activity.type == "event",
         output_model=None,
+        priority=1,
     ),
     "read_receipt": ActivityConfig(
         name="read_receipt",
@@ -317,6 +331,7 @@ ACTIVITY_ROUTES: Dict[str, ActivityConfig] = {
         input_model=AgenticUserIdentityCreatedActivity,
         selector=lambda activity: _is_agent_lifecycle_variant(activity, "AgenticUserIdentityCreated"),
         output_model=None,
+        priority=3,
     ),
     "agentic_user_identity_updated": ActivityConfig(
         name="agentic_user_identity_updated",
@@ -324,6 +339,7 @@ ACTIVITY_ROUTES: Dict[str, ActivityConfig] = {
         input_model=AgenticUserIdentityUpdatedActivity,
         selector=lambda activity: _is_agent_lifecycle_variant(activity, "AgenticUserIdentityUpdated"),
         output_model=None,
+        priority=3,
     ),
     "agentic_user_manager_updated": ActivityConfig(
         name="agentic_user_manager_updated",
@@ -331,6 +347,7 @@ ACTIVITY_ROUTES: Dict[str, ActivityConfig] = {
         input_model=AgenticUserManagerUpdatedActivity,
         selector=lambda activity: _is_agent_lifecycle_variant(activity, "AgenticUserManagerUpdated"),
         output_model=None,
+        priority=3,
     ),
     "agentic_user_enabled": ActivityConfig(
         name="agentic_user_enabled",
@@ -338,6 +355,7 @@ ACTIVITY_ROUTES: Dict[str, ActivityConfig] = {
         input_model=AgenticUserEnabledActivity,
         selector=lambda activity: _is_agent_lifecycle_variant(activity, "AgenticUserEnabled"),
         output_model=None,
+        priority=3,
     ),
     "agentic_user_disabled": ActivityConfig(
         name="agentic_user_disabled",
@@ -345,6 +363,7 @@ ACTIVITY_ROUTES: Dict[str, ActivityConfig] = {
         input_model=AgenticUserDisabledActivity,
         selector=lambda activity: _is_agent_lifecycle_variant(activity, "AgenticUserDisabled"),
         output_model=None,
+        priority=3,
     ),
     "agentic_user_deleted": ActivityConfig(
         name="agentic_user_deleted",
@@ -352,6 +371,7 @@ ACTIVITY_ROUTES: Dict[str, ActivityConfig] = {
         input_model=AgenticUserDeletedActivity,
         selector=lambda activity: _is_agent_lifecycle_variant(activity, "AgenticUserDeleted"),
         output_model=None,
+        priority=3,
     ),
     "agentic_user_undeleted": ActivityConfig(
         name="agentic_user_undeleted",
@@ -359,6 +379,7 @@ ACTIVITY_ROUTES: Dict[str, ActivityConfig] = {
         input_model=AgenticUserUndeletedActivity,
         selector=lambda activity: _is_agent_lifecycle_variant(activity, "AgenticUserUndeleted"),
         output_model=None,
+        priority=3,
     ),
     "agentic_user_workload_onboarding_updated": ActivityConfig(
         name="agentic_user_workload_onboarding_updated",
@@ -366,6 +387,7 @@ ACTIVITY_ROUTES: Dict[str, ActivityConfig] = {
         input_model=AgenticUserWorkloadOnboardingUpdatedActivity,
         selector=lambda activity: _is_agent_lifecycle_variant(activity, "AgenticUserWorkloadOnboardingUpdated"),
         output_model=None,
+        priority=3,
     ),
     # Invoke Activities with specific names and response types
     "config.open": ActivityConfig(
@@ -558,6 +580,7 @@ ACTIVITY_ROUTES: Dict[str, ActivityConfig] = {
         and cast(MessageSubmitActionInvokeActivity, activity).value.action_name == "feedback",
         output_model=None,
         is_invoke=True,
+        priority=3,
     ),
     "handoff.action": ActivityConfig(
         name="handoff.action",
@@ -636,6 +659,7 @@ ACTIVITY_ROUTES: Dict[str, ActivityConfig] = {
         input_model="InvokeActivity",
         selector=lambda activity: activity.type == "invoke",
         output_model=None,
+        priority=1,
     ),
     "installation_update": ActivityConfig(
         name="installation_update",
@@ -643,6 +667,7 @@ ACTIVITY_ROUTES: Dict[str, ActivityConfig] = {
         input_model="InstallUpdateActivity",
         selector=lambda activity: activity.type == "installationUpdate",
         output_model=None,
+        priority=1,
     ),
     "install.add": ActivityConfig(
         name="install.add",
@@ -665,6 +690,7 @@ ACTIVITY_ROUTES: Dict[str, ActivityConfig] = {
         input_model=TypingActivity,
         selector=lambda activity: isinstance(activity, TypingActivity),
         output_model=None,
+        priority=1,
     ),
     # Generic Activity Handler (catch-all)
     "activity": ActivityConfig(
@@ -673,5 +699,6 @@ ACTIVITY_ROUTES: Dict[str, ActivityConfig] = {
         input_model="Activity",
         selector=lambda activity: True,
         output_model=None,
+        priority=0,
     ),
 }

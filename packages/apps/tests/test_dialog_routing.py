@@ -432,7 +432,7 @@ class TestDialogRouting:
 
     def test_on_dialog_open_global_and_specific_both_fire(self, app_with_options: App) -> None:
         """Both global and specific handlers fire when an activity matches the specific dialog_id.
-        Handlers run in registration order."""
+        The specific handler runs first, even though the global one was registered first."""
 
         @app_with_options.on_dialog_open()
         async def handle_all(ctx: ActivityContext[TaskFetchInvokeActivity]) -> TaskModuleResponse:
@@ -460,8 +460,8 @@ class TestDialogRouting:
 
         handlers = app_with_options.router.select_handlers(matching_activity)
         assert len(handlers) == 2
-        assert handlers[0] == handle_all  # global registered first
-        assert handlers[1] == handle_my_form
+        assert handlers[0] == handle_my_form
+        assert handlers[1] == handle_all
 
     def test_on_dialog_open_returns_wrapped_response(self, app_with_options: App) -> None:
         """Test that handlers can also return InvokeResponse[TaskModuleResponse] (wrapped)."""

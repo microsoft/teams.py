@@ -112,7 +112,8 @@ class ActivityHandlerMixin(GeneratedActivityHandlerMixin, ABC):
                     match = pattern.match(ctx.text or "")
                     return match is not None
 
-            self.router.add_handler(selector, func)
+            # A pattern narrows on_message (priority 1)
+            self.router.add_handler(selector, func, priority=2)
             return func
 
         if handler is not None:
@@ -246,7 +247,8 @@ class ActivityHandlerMixin(GeneratedActivityHandlerMixin, ABC):
                     return False
                 return dialog_id == dialog_id_or_handler
 
-            self.router.add_handler(selector, func)
+            # A dialog id narrows the route, so those handlers run before the global ones
+            self.router.add_handler(selector, func, priority=2 if dialog_id_or_handler is None else 3)
             return func
 
         if handler is not None:
@@ -380,7 +382,8 @@ class ActivityHandlerMixin(GeneratedActivityHandlerMixin, ABC):
                     return False
                 return action == action_or_handler
 
-            self.router.add_handler(selector, func)
+            # An action narrows the route, so those handlers run before the global ones
+            self.router.add_handler(selector, func, priority=2 if action_or_handler is None else 3)
             return func
 
         if handler is not None:
@@ -546,7 +549,8 @@ class ActivityHandlerMixin(GeneratedActivityHandlerMixin, ABC):
 
                 return action == action_or_handler
 
-            self.router.add_handler(selector, func)
+            # Action.Execute narrows on_card_action (priority 2), and an action narrows it further
+            self.router.add_handler(selector, func, priority=3 if action_or_handler is None else 4)
             return func
 
         if handler is not None:

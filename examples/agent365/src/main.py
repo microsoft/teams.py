@@ -68,6 +68,7 @@ async def handle_agentic_user_identity_created(ctx: ActivityContext[AgenticUserI
         activity.value.expiration_date_time,
         activity.value.manager,
     )
+    await ctx.next()
 
 
 @app.on_agentic_user_identity_updated
@@ -79,6 +80,7 @@ async def handle_agentic_user_identity_updated(ctx: ActivityContext[AgenticUserI
         "[Agent365 lifecycle:identity_updated] updated_property=%s",
         activity.value.updated_property,
     )
+    await ctx.next()
 
 
 @app.on_agentic_user_manager_updated
@@ -87,18 +89,21 @@ async def handle_agentic_user_manager_updated(ctx: ActivityContext[AgenticUserMa
     activity = ctx.activity
     _log_lifecycle_envelope(activity, "manager_updated")
     logger.info("[Agent365 lifecycle:manager_updated] manager=%s", activity.value.manager)
+    await ctx.next()
 
 
 @app.on_agentic_user_enabled
 async def handle_agentic_user_enabled(ctx: ActivityContext[AgenticUserEnabledActivity]) -> None:
     """Log an agentic user enabled event."""
     _log_lifecycle_envelope(ctx.activity, "enabled")
+    await ctx.next()
 
 
 @app.on_agentic_user_disabled
 async def handle_agentic_user_disabled(ctx: ActivityContext[AgenticUserDisabledActivity]) -> None:
     """Log an agentic user disabled event."""
     _log_lifecycle_envelope(ctx.activity, "disabled")
+    await ctx.next()
 
 
 @app.on_agentic_user_deleted
@@ -107,12 +112,14 @@ async def handle_agentic_user_deleted(ctx: ActivityContext[AgenticUserDeletedAct
     activity = ctx.activity
     _log_lifecycle_envelope(activity, "deleted")
     logger.info("[Agent365 lifecycle:deleted] deletion_reason=%s", activity.value.deletion_reason)
+    await ctx.next()
 
 
 @app.on_agentic_user_undeleted
 async def handle_agentic_user_undeleted(ctx: ActivityContext[AgenticUserUndeletedActivity]) -> None:
     """Log an agentic user undeleted event."""
     _log_lifecycle_envelope(ctx.activity, "undeleted")
+    await ctx.next()
 
 
 @app.on_agentic_user_workload_onboarding_updated
@@ -127,6 +134,7 @@ async def handle_agentic_user_workload_onboarding_updated(
         activity.value.workload_name,
         activity.value.workload_onboarding_state,
     )
+    await ctx.next()
 
 
 @app.on_message_pattern(re.compile(r"hello|hi|greetings"))

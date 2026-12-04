@@ -64,6 +64,8 @@ from .options import AppOptions, InternalAppOptions
 from .plugins import PluginBase, PluginStartEvent
 from .routing import ActivityHandlerMixin, ActivityRouter
 from .routing.activity_context import ActivityContext
+from .routing.activity_route_configs import ACTIVITY_ROUTES
+from .routing.router import MIDDLEWARE_PRIORITY
 from .socket_mode import SocketModeAdapter, SocketModeOptions
 from .state import create_state_loader
 from .token_manager import DEFAULT_TENANT_FOR_GRAPH_TOKEN, SharePointCredentials, TokenManager
@@ -205,9 +207,14 @@ class App(ActivityHandlerMixin):
             event_emitter=self._events,
             oauth_registry=self._oauth_registry,
         )
-        self.on_signin_token_exchange(oauth_handlers.sign_in_token_exchange)
-        self.on_signin_verify_state(oauth_handlers.sign_in_verify_state)
-        self.on_signin_failure(oauth_handlers.sign_in_failure)
+        # Registered with middleware priority so they also run before app.use() middleware:
+        # token exchange deduplication must stop the rest of the chain for repeated exchanges.
+        for route, handler in (
+            ("signin.token-exchange", oauth_handlers.sign_in_token_exchange),
+            ("signin.verify-state", oauth_handlers.sign_in_verify_state),
+            ("signin.failure", oauth_handlers.sign_in_failure),
+        ):
+            self.router.add_handler(ACTIVITY_ROUTES[route].selector, handler, MIDDLEWARE_PRIORITY)
 
         self.entra_token_validator: Optional[TokenValidator] = None
         if self.credentials and hasattr(self.credentials, "client_id"):
@@ -555,8 +562,8 @@ class App(ActivityHandlerMixin):
         )
 
     def use(self, middleware: Callable[[ActivityContext[ActivityBase]], Awaitable[None]]) -> None:
-        """Add middleware to run on all activities."""
-        self.router.add_handler(lambda _: True, middleware)
+        """Add middleware to run on all activities, before any route handler."""
+        self.router.add_handler(lambda _: True, middleware, MIDDLEWARE_PRIORITY)
 
     def add_oauth_flow(
         self,
