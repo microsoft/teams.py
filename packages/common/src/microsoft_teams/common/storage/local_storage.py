@@ -44,8 +44,25 @@ class LocalStorage(Storage[str, V]):
         data: Optional[Dict[str, V]] = None,
         options: Optional[LocalStorageOptions] = None,
     ):
+        """
+        Create a key-value store, optionally seeded with ``data``.
+
+        Args:
+            data: Initial entries. Their order is treated as least to most recently used.
+            options: ``options.max`` caps the number of entries. ``None`` or ``0`` means no limit.
+                When ``data`` has more entries than ``max``, the least recently used ones (the
+                first in ``data``) are dropped so the store starts within the limit. ``set()``
+                with a new key evicts least recently used entries to make room.
+
+        Raises:
+            ValueError: If ``options.max`` is negative.
+        """
         self._store = OrderedDict(data or {})
         self._options = options or LocalStorageOptions()
+        if self._options.max is not None and self._options.max < 0:
+            raise ValueError(f"LocalStorageOptions.max must be None or >= 0, got {self._options.max}")
+        if self._options.max:
+            self._evict_to(self._options.max)
 
     def get(self, key: str) -> Optional[V]:
         if key not in self._store:
@@ -61,10 +78,15 @@ class LocalStorage(Storage[str, V]):
     def set(self, key: str, value: V) -> None:
         if key in self._store:
             del self._store[key]
-        elif self._options.max and len(self._store) >= self._options.max:
-            self._store.popitem(last=False)
+        elif self._options.max:
+            self._evict_to(self._options.max - 1)
 
         self._store[key] = value
+
+    def _evict_to(self, limit: int) -> None:
+        """Drop least recently used items until at most ``limit`` remain."""
+        while len(self._store) > limit:
+            self._store.popitem(last=False)
 
     async def async_set(self, key: str, value: V) -> None:
         return self.set(key, value)
