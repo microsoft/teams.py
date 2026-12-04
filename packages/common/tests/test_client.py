@@ -565,3 +565,36 @@ def test_clone_user_agent_multi_token_override():
     clone = client.clone(ClientOptions(headers={"User-Agent": "myapp/2.0 partner/3.0"}))
     ua = clone._options.headers["User-Agent"]
     assert ua == "teams-bot/1.0 myapp/2.0 partner/3.0"
+
+
+def _record_header(name: str, seen: list[list[str]]) -> httpx2.MockTransport:
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        seen.append(request.headers.get_list(name))
+        return httpx2.Response(200, json={"ok": True})
+
+    return httpx2.MockTransport(handler)
+
+
+@pytest.mark.asyncio
+async def test_request_header_replaces_default_header_with_different_case(use_mock_transport):
+    seen: list[list[str]] = []
+    client = create_mock_client(
+        _record_header("content-type", seen),
+        ClientOptions(base_url="https://example.com", headers={"Content-Type": "application/json"}),
+    )
+
+    await client.get("/case", headers={"content-type": "text/plain"})
+
+    assert seen == [["text/plain"]]
+
+
+@pytest.mark.asyncio
+async def test_clone_header_override_with_different_case_sends_one_value(use_mock_transport):
+    seen: list[list[str]] = []
+    use_mock_transport(_record_header("x-tenant", seen))
+    client = Client(ClientOptions(base_url="https://example.com", headers={"X-Tenant": "first"}))
+
+    clone = client.clone(ClientOptions(headers={"x-tenant": "second"}))
+    await clone.get("/case")
+
+    assert seen == [["second"]]
