@@ -28,7 +28,12 @@ class AppTokenProvider(
         scope: str | None = None,
         tenant_id: str | None = None,
     ) -> TokenProtocol | None:
-        """Acquire an app-only token."""
+        """Acquire an app-only token.
+
+        The tenant is ``tenant_id``, then the credentials' tenant, then a default that depends
+        on the scope: ``common`` for the Graph scope, the cloud's login tenant for every other
+        scope (the Bot Framework scope included).
+        """
         return await self._token_manager.get_app_token(scope or self._cloud.bot_scope, tenant_id)
 
     async def get_agentic_user_token(

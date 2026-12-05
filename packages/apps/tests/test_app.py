@@ -541,7 +541,28 @@ class TestApp:
         with patch.object(app.token_provider, "get_app_token", autospec=True, return_value=None) as get_app_token:
             await app._get_graph_token()
 
-        get_app_token.assert_awaited_once_with(PUBLIC.graph_scope, "credentials-tenant")
+        get_app_token.assert_awaited_once_with(PUBLIC.graph_scope, None)
+
+    @pytest.mark.asyncio
+    async def test_get_graph_token_forwards_caller_tenant(self):
+        app = App(client_id="test-client-id", client_secret="test-secret", tenant_id="credentials-tenant")
+
+        with patch.object(app.token_provider, "get_app_token", autospec=True, return_value=None) as get_app_token:
+            await app._get_graph_token("caller-tenant")
+
+        get_app_token.assert_awaited_once_with(PUBLIC.graph_scope, "caller-tenant")
+
+    @pytest.mark.asyncio
+    async def test_get_graph_token_resolves_tenant_through_token_manager(self):
+        with patch.dict("os.environ", {"TENANT_ID": ""}, clear=False):
+            app = App(client_id="test-client-id", client_secret="test-secret")
+        manager = app.token_provider._token_manager
+
+        with patch.object(manager, "_get_token", autospec=True, return_value=None) as get_token:
+            await app._get_graph_token()
+
+        assert get_token.await_args.kwargs["tenant_id"] == "common"
+        assert manager._default_tenant_for_scope(PUBLIC.graph_scope) == "common"
 
     # The guard on `_get_agentic_graph_token`. A blueprint-level identity names no agentic user, so there is nobody to
     # acquire as, and the guard must refuse WITHOUT reaching the token provider. That shape is reachable rather than
