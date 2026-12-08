@@ -527,7 +527,7 @@ class TestInboundActivityTokenValidator:
     @pytest.mark.asyncio
     async def test_validate_token_accepts_uppercase_guid_tid(self):
         validator = InboundActivityTokenValidator("test-app-id")
-        tenant_id = TENANT_ID.upper()
+        tenant_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".upper()
         entra_validator = MagicMock()
         entra_validator.validate_token = AsyncMock(return_value={"tid": tenant_id, "azp": AGENT_365_PLATFORM_APP_ID})
 
