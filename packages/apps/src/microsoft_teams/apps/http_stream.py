@@ -37,7 +37,7 @@ logger = logging.getLogger(__name__)
 
 
 class StreamReplyChain(NamedTuple):
-    """Where the first message of a stream is created, as a reply in a reply chain (thread).
+    """Where stream requests are sent in a reply chain (thread).
 
     This API is in preview and may change in the future.
     Diagnostic: ExperimentalTeamsThreading
@@ -46,8 +46,9 @@ class StreamReplyChain(NamedTuple):
     chat_or_channel_id: str
     """The id of the chat or channel the reply chain is in, from `channel_data.chat.id` or `channel_data.channel.id`.
 
-    Only the first message of the stream is created here.
-    The stream's conversation reference must be for the same conversation, because later chunks are sent to it.
+    Every chat-thread streamed request is sent here; channels use this only for the first request.
+    The stream's conversation reference must be for the same conversation.
+    Later channel requests and ordinary timeout recovery use the reference conversation.
     """
 
     reply_chain_id: str
@@ -63,7 +64,7 @@ class StreamOptions:
     """
 
     reply_chain: Optional[StreamReplyChain] = None
-    """When set, the first message of the stream is created as a reply in this reply chain."""
+    """When set, chat streams use this reply chain for every streamed request; channel streams use it for the first."""
 
 
 class HttpStream(StreamerProtocol):
@@ -90,9 +91,9 @@ class HttpStream(StreamerProtocol):
             client (ApiClient): The API client used to send activities to Microsoft Teams.
             ref (ConversationReference): Reference to the Teams conversation.
             options (Optional[StreamOptions]): Options for the stream.
-                When `options.reply_chain` is set, the first message of the stream is created as a reply in that
-                reply chain (thread).
-                Later chunks, updates and the final message always use the conversation of `ref`.
+                When `options.reply_chain` is set, every chat-thread streamed request uses that reply chain (thread).
+                Channel streams use the reply chain only for the first request.
+                Later channel requests and ordinary timeout recovery use the conversation of `ref`.
         """
         super().__init__()
         self._ref = ref
@@ -456,7 +457,7 @@ class HttpStream(StreamerProtocol):
         self, reply_chain: StreamReplyChain, to_send: Union[TypingActivityInput, MessageActivityInput]
     ) -> SentActivity:
         """
-        Create the first message of the stream as a reply in the reply chain (thread).
+        Send every chat-thread stream request, or the first channel stream request, to the reply chain (thread).
 
         In a channel, when the service answers HTTP 404 and the reply chain id is a plain non-zero number,
         the message is created in the conversation of the stream instead, once.
@@ -492,7 +493,7 @@ class HttpStream(StreamerProtocol):
         try:
             if to_send.id and not any(e.type == "streaminfo" for e in (to_send.entities or [])):
                 res = await self._client.conversations.update_activity(self._ref.conversation.id, to_send.id, to_send)
-            elif self._reply_chain and not to_send.id:
+            elif self._reply_chain and (not to_send.id or self._ref.conversation.conversation_type != "channel"):
                 res = await self._create_in_reply_chain(self._reply_chain, to_send)
             else:
                 res = await self._client.conversations.create_activity(self._ref.conversation.id, to_send)

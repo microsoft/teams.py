@@ -5,9 +5,11 @@ Licensed under the MIT License.
 # pyright: basic
 
 import asyncio
+import json
 import warnings
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx2
 import pytest
 from httpx2 import HTTPStatusError, Request, Response
 from microsoft_teams import apps
@@ -20,6 +22,7 @@ from microsoft_teams.api import (
     ConversationAccount,
     ConversationReference,
     MessageActivityInput,
+    PlanInfoEntity,
     SensitivityUsageInfo,
     SentActivity,
     SuggestedActions,
@@ -1220,9 +1223,11 @@ class TestHttpStreamReplyChain:
         return StreamReplyChain(chat_or_channel_id="chat-id", reply_chain_id="root-1")
 
     @pytest.mark.asyncio
-    async def test_creates_the_first_chunk_in_the_reply_chain_and_sends_the_rest_to_the_conversation(
-        self, api_client, ref, reply_chain
+    @pytest.mark.parametrize("conversation_type", ["personal", "groupChat"])
+    async def test_keeps_every_chat_stream_request_in_the_reply_chain(
+        self, api_client, ref, reply_chain, conversation_type
     ):
+        ref.conversation.conversation_type = conversation_type
         stream = HttpStream(api_client, ref, StreamOptions(reply_chain))
 
         stream.emit("one")
@@ -1231,17 +1236,186 @@ class TestHttpStreamReplyChain:
         await asyncio.sleep(0)
         await stream.close()
 
-        api_client.conversations._create_reply_chain_activity.assert_called_once()
-        args = api_client.conversations._create_reply_chain_activity.call_args.args
+        calls = api_client.conversations._create_reply_chain_activity.call_args_list
+        assert len(calls) == 3
+        assert all(call.args[:2] == ("chat-id", "root-1") for call in calls)
+        args = calls[0].args
         assert args[:2] == ("chat-id", "root-1")
         assert isinstance(args[2], TypingActivityInput)
         assert args[2].id is None
         assert args[2].reply_to_id == "test-activity"
         assert args[2].conversation == ref.conversation
-        later = api_client.conversations.create_activity.call_args_list
-        assert len(later) == 2
-        assert all(call.args[0] == "conversation-id" for call in later)
-        assert all(call.args[1].id == "stream-1" for call in later)
+        assert all(call.args[2].id == "stream-1" for call in calls[1:])
+        assert calls[-1].args[2].text == "onetwo"
+        api_client.conversations.create_activity.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("scope", ["personal", "groupChat", "channel", "channel-fallback", "unplaced"])
+    @pytest.mark.parametrize("start", ["emit", "update"])
+    async def test_stream_wire_routes_preserve_payloads_and_ids(self, ref, scope, start):
+        requests = []
+        fallback = scope == "channel-fallback"
+        ref.conversation.conversation_type = "channel" if scope.startswith("channel") else "personal"
+        if scope == "groupChat":
+            ref.conversation.conversation_type = "groupChat"
+        chain_path = "/teams/v3/conversations/chat%2Fid/replyChains/100"
+        activities_path = "/teams/v3/conversations/conversation-id/activities"
+
+        def handle(request):
+            requests.append((request.method, request.url.raw_path.decode(), json.loads(request.content)))
+            if fallback and len(requests) == 1:
+                return Response(404)
+            if len(requests) == (2 if fallback else 1):
+                return Response(201, json={"id": "stream-1"})
+            return Response(202)
+
+        card = AdaptiveCard(body=[TextBlock(text="Final card")])
+        completion = MessageActivityInput(text="two", entities=[PlanInfoEntity(plan_type="complete")]).add_card(card)
+        chunks = MagicMock()
+        closed = MagicMock()
+        async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as http:
+            options = None if scope == "unplaced" else StreamOptions(StreamReplyChain("chat/id", "100"))
+            stream = HttpStream(ApiClient(ref.service_url, Client(_http=http)), ref, options)
+            stream.on_chunk(chunks)
+            stream.on_close(closed)
+            if start == "update":
+                stream.update("one")
+            else:
+                stream.emit("one")
+            await stream._pending
+            stream.emit(completion)
+            await stream._pending
+            result = await stream.close()
+
+        expected_paths = (
+            [activities_path] * 3
+            if scope == "unplaced" or fallback
+            else [chain_path, activities_path, activities_path]
+            if scope == "channel"
+            else [chain_path] * 3
+        )
+        if fallback:
+            expected_paths.insert(0, chain_path)
+        assert [path for _, path, _ in requests] == expected_paths
+        assert all(method == "POST" for method, _, _ in requests)
+        payloads = [payload for _, _, payload in requests[int(fallback) :]]
+        first, content, final = payloads
+        assert [payload["type"] for payload in payloads] == ["typing", "typing", "message"]
+        assert "id" not in first
+        assert [content["id"], final["id"]] == ["stream-1", "stream-1"]
+        assert first["text"] == "one"
+        expected_text = "two" if start == "update" else "onetwo"
+        assert content["text"] == final["text"] == expected_text
+        assert first["entities"] == [
+            {
+                "type": "streaminfo",
+                "streamType": "informative" if start == "update" else "streaming",
+                "streamSequence": 1,
+            }
+        ]
+        assert content["entities"] == [
+            {"type": "streaminfo", "streamType": "streaming", "streamSequence": 2, "streamId": "stream-1"}
+        ]
+        assert final["attachments"] == completion.model_dump(by_alias=True, exclude_none=True)["attachments"]
+        assert {"type": "planInfo", "planType": "complete"} in final["entities"]
+        assert {"type": "streaminfo", "streamType": "final", "streamId": "stream-1"} in final["entities"]
+        assert final["channelData"] == {"streamId": "stream-1", "streamType": "final"}
+        assert all(payload["replyToId"] == ref.activity_id for payload in payloads)
+        assert result is not None
+        assert result.id == "stream-1"
+        assert result.activity_params.text == expected_text
+        assert [call.args[0].id for call in chunks.call_args_list] == ["stream-1", "stream-1"]
+        closed.assert_called_once_with(result)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("timeout_during_chunk", [False, True])
+    async def test_placed_chat_timeout_preserves_plain_update_wire_route(self, ref, timeout_during_chunk):
+        requests = []
+        chain_path = "/teams/v3/conversations/chat%2Fid/replyChains/100"
+        update_path = "/teams/v3/conversations/conversation-id/activities/stream-1"
+
+        def handle(request):
+            requests.append((request.method, request.url.raw_path.decode(), json.loads(request.content)))
+            if len(requests) == 1:
+                return Response(201, json={"id": "stream-1"})
+            if len(requests) == 2:
+                return Response(403, json={"error": {"message": "exceeded streaming time"}})
+            return Response(200, json={"id": "stream-1"})
+
+        async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as http:
+            stream = HttpStream(
+                ApiClient(ref.service_url, Client(_http=http)), ref, StreamOptions(StreamReplyChain("chat/id", "100"))
+            )
+            stream.emit("Answer")
+            await stream._pending
+            if timeout_during_chunk:
+                stream.emit(" continued")
+                await stream._pending
+            result = await stream.close()
+
+        assert [(method, path) for method, path, _ in requests] == [
+            ("POST", chain_path),
+            ("POST", chain_path),
+            ("PUT", update_path),
+        ]
+        final = requests[-1][2]
+        assert final["id"] == "stream-1"
+        assert final["text"] == ("Answer continued" if timeout_during_chunk else "Answer")
+        assert all(entity["type"] != "streaminfo" for entity in final.get("entities", []))
+        assert "channelData" not in final
+        assert result is not None
+        assert result.id == "stream-1"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", [400, 404, 403])
+    async def test_rejected_chat_final_stays_on_reply_chain_without_fallback(self, ref, status):
+        requests = []
+        failures = []
+        responses = []
+        chain_path = "/teams/v3/conversations/chat%2Fid/replyChains/100"
+
+        def handle(request):
+            requests.append((request.method, request.url.raw_path.decode(), json.loads(request.content)))
+            response = (
+                Response(201, json={"id": "stream-1"})
+                if len(requests) == 1
+                else Response(status, json={"error": {"message": "Final request rejected"}})
+            )
+            responses.append(response)
+            return response
+
+        async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as http:
+
+            async def record_response(response):
+                try:
+                    response.raise_for_status()
+                except HTTPStatusError as error:
+                    failures.append(error)
+                    raise
+
+            stream = HttpStream(
+                ApiClient(ref.service_url, Client(_http=http)), ref, StreamOptions(StreamReplyChain("chat/id", "100"))
+            )
+            http.event_hooks["response"].append(record_response)
+            on_close = MagicMock()
+            stream.on_close(on_close)
+            stream.emit("Answer")
+            await stream._pending
+            with patch("microsoft_teams.apps.utils.retry.asyncio.sleep", new_callable=AsyncMock) as sleep:
+                with pytest.raises(TerminalStreamError if status == 403 else HTTPStatusError) as caught:
+                    await stream.close()
+
+        attempts = 1 if status == 403 else 5
+        assert len(requests) == 1 + attempts
+        assert [(method, path) for method, path, _ in requests] == [("POST", chain_path)] * (1 + attempts)
+        assert all(payload["id"] == "stream-1" and payload["type"] == "message" for _, _, payload in requests[1:])
+        assert sleep.await_count == attempts - 1
+        if status == 403:
+            assert caught.value.__cause__ is failures[-1]
+        else:
+            assert caught.value is failures[-1]
+        assert failures[-1].response is responses[-1]
+        on_close.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_the_first_chunk_in_the_reply_chain_does_not_emit_the_preview_warning(self, ref, reply_chain):
@@ -1269,7 +1443,7 @@ class TestHttpStreamReplyChain:
             await asyncio.sleep(0)
             await stream.close()
 
-        activities.create_reply_chain.assert_called_once()
+        assert activities.create_reply_chain.await_count == 2
         assert [w for w in caught if issubclass(w.category, ExperimentalWarning)] == []
 
     @pytest.mark.asyncio
