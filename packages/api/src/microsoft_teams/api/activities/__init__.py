@@ -3,9 +3,11 @@ Copyright (c) Microsoft Corporation. All rights reserved.
 Licensed under the MIT License.
 """
 
-from typing import Annotated, Any, Union
+import re
+from typing import Annotated, Any, Union, cast
 
 from pydantic import Field, TypeAdapter, ValidationError
+from pydantic_core import ErrorDetails
 
 from . import event, install_update, invoke, message
 from .activity_params import ActivityParams
@@ -45,33 +47,34 @@ Activity = Annotated[
 ActivityTypeAdapter = TypeAdapter[Activity](Activity)
 ActivityTypeAdapter.rebuild()
 
-_NESTED_DISCRIMINATOR_KEYS = ("name", "action", "valueType", "value_type")
-"""Discriminators besides `type` that the activity unions read when present."""
-
 
 def validate_inbound_activity(data: dict[str, Any]) -> Union[Activity, UnrecognizedActivity]:
     """
     Validate an inbound activity into its typed model, or an `UnrecognizedActivity` when the SDK has no model for it.
 
-    The fallback applies only when validation fails on the union discriminator and every discriminator present
-    (`type`, and `name`, `action`, `valueType` / `value_type`) is a string. An activity that fails for any other
-    reason, such as a missing required field or a discriminator that isn't a string, still raises.
+    The fallback applies only when validation fails on a union discriminator, and the discriminator that failed (for
+    example `type`, `name`, `action` or `valueType`, whichever the activity's shape is selected by) holds a string.
+    Other fields don't affect the decision. An activity that fails for any other reason, such as a missing required
+    field or a discriminator that isn't a string, still raises.
     """
     try:
         return ActivityTypeAdapter.validate_python(data)
     except ValidationError as error:
-        if not any(detail["type"] == "union_tag_invalid" for detail in error.errors()):
-            raise
-        if not _has_string_discriminators(data):
+        tag_errors = [detail for detail in error.errors() if detail["type"] == "union_tag_invalid"]
+        if not tag_errors or not all(_is_string_tag(detail) for detail in tag_errors):
             raise
         return UnrecognizedActivity.model_validate(data)
 
 
-def _has_string_discriminators(data: dict[str, Any]) -> bool:
-    """Whether `type` is a string and each nested discriminator, when present, is one too."""
-    if not isinstance(data.get("type"), str):
+def _is_string_tag(detail: ErrorDetails) -> bool:
+    """Whether the discriminator a `union_tag_invalid` error is about holds a string in the input it checked."""
+    if not isinstance(detail["input"], dict):
         return False
-    return all(isinstance(data[key], str) for key in _NESTED_DISCRIMINATOR_KEYS if key in data)
+    source = cast(dict[str, Any], detail["input"])
+    # The discriminator is named in quotes, with each accepted alias, e.g. "'value_type' | 'valueType'".
+    keys = re.findall(r"'([^']+)'", str(detail.get("ctx", {}).get("discriminator", "")))
+    values = [source[key] for key in keys if key in source]
+    return bool(values) and all(isinstance(value, str) for value in values)
 
 
 # Combine all exports from submodules

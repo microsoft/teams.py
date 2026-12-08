@@ -170,3 +170,21 @@ def test_typed_handler_cannot_be_annotated_with_unrecognized_activity() -> None:
 
     with pytest.raises(TypeError):
         app.on_event(handle)  # pyright: ignore[reportArgumentType]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"type": "trace", "valueType": 5},
+        {"type": "handoff", "action": 7},
+        {"type": "event", "name": "application/vnd.unknown", "action": 3},
+    ],
+    ids=["trace-int-valueType", "handoff-int-action", "unknown-event-int-action"],
+)
+async def test_fields_outside_the_discriminator_path_do_not_block_the_fallback(fields: dict[str, Any]) -> None:
+    result, seen = await _process(_payload(**fields))
+
+    assert result.status == 200
+    assert len(seen) == 1
+    assert isinstance(seen[0], UnrecognizedActivity)
