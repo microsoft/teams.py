@@ -25,6 +25,7 @@ from microsoft_teams.api.auth.cloud_environment import PUBLIC, CloudEnvironment
 from microsoft_teams.api.clients.user.params import GetUserTokenParams
 from microsoft_teams.common import Client, LocalStorage, Storage
 from opentelemetry.trace import Span
+from pydantic import ValidationError
 
 if TYPE_CHECKING:
     from .app_events import EventManager
@@ -283,7 +284,7 @@ class ActivityProcessor:
 
     async def process_activity(self, plugins: List[PluginBase], event: ActivityEvent) -> InvokeResponse[Any]:
         activity_dict = event.body.model_dump(by_alias=True, exclude_none=True)
-        activity = ActivityTypeAdapter.validate_python(activity_dict)
+        activity = _validate_activity(activity_dict)
         options = self.agent365_baggage_options
         if _is_agent365_baggage_options(options):
             with agent365_baggage(
@@ -539,3 +540,20 @@ class ActivityProcessor:
                 raise
             finally:
                 record_handler_duration((perf_counter() - started_at) * 1000, handler_type, handler_dispatch)
+
+
+def _validate_activity(activity_dict: dict[str, Any]) -> Any:
+    """
+    Validate an inbound activity into its typed model.
+
+    Teams can send activity types, actions and names the SDK has no model for yet (for example `endOfConversation`,
+    `trace`, `handoff`, or an unlisted event or invoke name). Those fail only on the discriminator, so they are
+    validated as the generic activity model instead, and still reach `on_activity` rather than failing the request.
+    An activity that fails for any other reason, such as a missing required field, still raises.
+    """
+    try:
+        return ActivityTypeAdapter.validate_python(activity_dict)
+    except ValidationError as error:
+        if not any(detail["type"] == "union_tag_invalid" for detail in error.errors()):
+            raise
+        return ActivityBase.model_validate(activity_dict)

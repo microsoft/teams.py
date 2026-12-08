@@ -1,0 +1,83 @@
+"""
+Copyright (c) Microsoft Corporation. All rights reserved.
+Licensed under the MIT License.
+"""
+# pyright: basic
+
+import warnings
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+from microsoft_teams.api import TokenProtocol
+from microsoft_teams.api.activities import Activity
+from microsoft_teams.apps import App
+from microsoft_teams.apps.events import ActivityEvent, CoreActivity
+from microsoft_teams.apps.routing.activity_context import ActivityContext
+from pydantic import ValidationError
+
+
+def _payload(**fields: Any) -> dict[str, Any]:
+    return {
+        "id": "activity-1",
+        "channelId": "msteams",
+        "serviceUrl": "https://service.url",
+        "from": {"id": "user-1", "name": "Test User"},
+        "conversation": {"id": "conversation-1", "conversationType": "personal"},
+        "recipient": {"id": "bot-1", "name": "Test Bot"},
+        **fields,
+    }
+
+
+async def _process(payload: dict[str, Any]) -> tuple[Any, list[Any]]:
+    app = App(storage=MagicMock(), client_id="test-client-id", client_secret="test-secret")
+    seen: list[Any] = []
+
+    @app.on_activity
+    async def handle(ctx: ActivityContext[Activity]) -> None:
+        seen.append(ctx.activity)
+
+    token = MagicMock(spec=TokenProtocol)
+    token.service_url = "https://service.url"
+    with patch("microsoft_teams.apps.app_process.ApiClient") as api_client:
+        api = MagicMock()
+        api.users.token.get = AsyncMock(side_effect=Exception("no token"))
+        api.clone.return_value = api
+        api_client.return_value = api
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            result = await app.activity_processor.process_activity(
+                [], ActivityEvent(body=CoreActivity.model_validate(payload), token=token)
+            )
+    return result, seen
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"type": "endOfConversation"},
+        {"type": "trace", "name": "debug"},
+        {"type": "handoff"},
+        {"type": "event", "name": "application/vnd.unknown"},
+        {"type": "invoke", "name": "unknown/thing"},
+        {"type": "installationUpdate", "action": "weird"},
+    ],
+    ids=["endOfConversation", "trace", "handoff", "unknown-event", "unknown-invoke", "unknown-install-action"],
+)
+async def test_unrecognized_activity_reaches_on_activity(fields: dict[str, Any]) -> None:
+    result, seen = await _process(_payload(**fields))
+
+    assert result.status == 200
+    assert len(seen) == 1
+    assert seen[0].type == fields["type"]
+    assert seen[0].id == "activity-1"
+
+
+@pytest.mark.asyncio
+async def test_recognized_activity_missing_a_required_field_still_fails() -> None:
+    payload = _payload(type="message", text="hi")
+    del payload["recipient"]
+
+    with pytest.raises(ValidationError):
+        await _process(payload)
