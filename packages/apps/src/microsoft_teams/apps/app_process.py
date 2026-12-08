@@ -10,15 +10,14 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional
 from microsoft_teams.api import (
     Account,
     ActivityBase,
-    ActivityTypeAdapter,
     ApiClient,
     ApiClientSettings,
     ConversationReference,
     InvokeResponse,
     SentActivity,
     TokenProtocol,
-    UnrecognizedActivity,
     is_invoke_response,
+    validate_inbound_activity,
 )
 from microsoft_teams.api.activities import Activity as ValidatedActivity
 from microsoft_teams.api.activities.invoke_activity import InvokeActivity as InvokeActivityBase
@@ -26,7 +25,6 @@ from microsoft_teams.api.auth.cloud_environment import PUBLIC, CloudEnvironment
 from microsoft_teams.api.clients.user.params import GetUserTokenParams
 from microsoft_teams.common import Client, LocalStorage, Storage
 from opentelemetry.trace import Span
-from pydantic import ValidationError
 
 if TYPE_CHECKING:
     from .app_events import EventManager
@@ -285,7 +283,9 @@ class ActivityProcessor:
 
     async def process_activity(self, plugins: List[PluginBase], event: ActivityEvent) -> InvokeResponse[Any]:
         activity_dict = event.body.model_dump(by_alias=True, exclude_none=True)
-        activity = _validate_activity(activity_dict)
+        # An UnrecognizedActivity reaches only on_activity and middleware. Handler, plugin and event contracts are
+        # still typed with the Activity union, so it is passed on as that type.
+        activity = cast(ValidatedActivity, validate_inbound_activity(activity_dict))
         options = self.agent365_baggage_options
         if _is_agent365_baggage_options(options):
             with agent365_baggage(
@@ -541,35 +541,3 @@ class ActivityProcessor:
                 raise
             finally:
                 record_handler_duration((perf_counter() - started_at) * 1000, handler_type, handler_dispatch)
-
-
-def _validate_activity(activity_dict: dict[str, Any]) -> Any:
-    """
-    Validate an inbound activity into its typed model.
-
-    Teams can send activity types, actions and names the SDK has no model for yet (for example `endOfConversation`,
-    `trace`, `handoff`, or an unlisted event or invoke name). Those fail only on the discriminator, so they are
-    validated as the generic activity model instead, and still reach `on_activity` rather than failing the request.
-    They become an `UnrecognizedActivity`, which reaches `on_activity` and middleware but no typed route.
-
-    An activity that fails for any other reason, such as a missing required field or a discriminator (`type`,
-    `name`, `action`, `valueType`) that isn't a string, still raises.
-    """
-    try:
-        return ActivityTypeAdapter.validate_python(activity_dict)
-    except ValidationError as error:
-        if not any(detail["type"] == "union_tag_invalid" for detail in error.errors()):
-            raise
-        if not _has_string_discriminators(activity_dict):
-            raise
-        return UnrecognizedActivity.model_validate(activity_dict)
-
-
-_DISCRIMINATOR_KEYS = ("type", "name", "action", "valueType")
-
-
-def _has_string_discriminators(activity_dict: dict[str, Any]) -> bool:
-    """Whether `type` is a string and each other discriminator, when present, is one too."""
-    if not isinstance(activity_dict.get("type"), str):
-        return False
-    return all(isinstance(activity_dict[key], str) for key in _DISCRIMINATOR_KEYS[1:] if key in activity_dict)

@@ -121,9 +121,52 @@ async def test_unrecognized_event_skips_typed_event_handlers() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "fields",
-    [{"type": 123}, {"type": "event", "name": 5}, {"type": "installationUpdate", "action": ["add"]}],
-    ids=["int-type", "int-name", "list-action"],
+    [
+        {"type": 123},
+        {"type": "event", "name": 5},
+        {"type": "installationUpdate", "action": ["add"]},
+        {"type": "event", "name": "agentLifecycle", "valueType": 5},
+        {"type": "event", "name": "agentLifecycle", "value_type": 5},
+    ],
+    ids=["int-type", "int-name", "list-action", "int-valueType", "int-value_type"],
 )
 async def test_non_string_discriminator_still_fails(fields: dict[str, Any]) -> None:
     with pytest.raises(ValidationError):
         await _process(_payload(**fields))
+
+
+@pytest.mark.asyncio
+async def test_on_activity_handler_can_be_annotated_with_unrecognized_activity() -> None:
+    app = App(storage=MagicMock(), client_id="test-client-id", client_secret="test-secret")
+    seen: list[Any] = []
+
+    # The runtime check accepts this widened annotation; the generated `on_activity` signature still says `Activity`.
+    @app.on_activity  # pyright: ignore[reportArgumentType]
+    async def handle(ctx: ActivityContext[Activity | UnrecognizedActivity]) -> None:
+        seen.append(ctx.activity)
+
+    token = MagicMock(spec=TokenProtocol)
+    token.service_url = "https://service.url"
+    with patch("microsoft_teams.apps.app_process.ApiClient") as api_client:
+        api = MagicMock()
+        api.users.token.get = AsyncMock(side_effect=Exception("no token"))
+        api.clone.return_value = api
+        api_client.return_value = api
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            await app.activity_processor.process_activity(
+                [], ActivityEvent(body=CoreActivity.model_validate(_payload(type="handoff")), token=token)
+            )
+
+    assert len(seen) == 1
+    assert isinstance(seen[0], UnrecognizedActivity)
+
+
+def test_typed_handler_cannot_be_annotated_with_unrecognized_activity() -> None:
+    app = App(storage=MagicMock(), client_id="test-client-id", client_secret="test-secret")
+
+    async def handle(ctx: ActivityContext[EventActivity | UnrecognizedActivity]) -> None:
+        return None
+
+    with pytest.raises(TypeError):
+        app.on_event(handle)  # pyright: ignore[reportArgumentType]

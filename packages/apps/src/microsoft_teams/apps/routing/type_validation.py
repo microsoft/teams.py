@@ -5,7 +5,9 @@ Licensed under the MIT License.
 
 import inspect
 import logging
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Union, get_args, get_origin
+
+from microsoft_teams.api import UnrecognizedActivity
 
 from .activity_context import ActivityContext
 
@@ -43,7 +45,9 @@ def validate_handler_type(
                 if param_type.__origin__ is ActivityContext and param_type.__args__:
                     actual_activity_type = param_type.__args__[0]
 
-                    if actual_activity_type != expected_activity_type:
+                    if actual_activity_type != expected_activity_type and not _is_with_unrecognized(
+                        actual_activity_type, expected_activity_type, method_name
+                    ):
                         # Get names for the error message
                         actual_name = getattr(actual_activity_type, "__name__", str(actual_activity_type))
                         if actual_name == "Annotated":
@@ -66,3 +70,17 @@ def validate_handler_type(
     except Exception as e:
         # Other exceptions are just warnings (e.g., complex type resolution issues)
         logger.warning(f"Could not validate types for handler {func.__name__}: {e}")
+
+
+def _is_with_unrecognized(actual: Any, expected: Any, method_name: str) -> bool:
+    """
+    Whether an `on_activity` handler is annotated with the expected type widened by `UnrecognizedActivity`.
+
+    Only the catch-all route receives an `UnrecognizedActivity`, so `Activity | UnrecognizedActivity` is accepted there.
+    """
+    if method_name != "on_activity":
+        return False
+    origin = get_origin(actual)
+    if origin is not Union and type(actual).__name__ != "UnionType":
+        return False
+    return set(get_args(actual)) == {expected, UnrecognizedActivity}
