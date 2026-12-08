@@ -484,8 +484,8 @@ class TestInboundActivityTokenValidator:
         "tenant_id",
         [
             "tenant-id",
-            f"{TENANT_ID}/v2.0/.well-known/openid-configuration?appid=attacker#",
-            f"{TENANT_ID}/discovery/v2.0/keys?appid=attacker&",
+            f"{TENANT_ID}/v2.0/.well-known/openid-configuration?appid=other-app#",
+            f"{TENANT_ID}/discovery/v2.0/keys?appid=other-app&",
             f"../{TENANT_ID}",
             f"{TENANT_ID}\n",
         ],
