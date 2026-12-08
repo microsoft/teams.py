@@ -17,6 +17,7 @@ from microsoft_teams.api import (
     InvokeResponse,
     SentActivity,
     TokenProtocol,
+    UnrecognizedActivity,
     is_invoke_response,
 )
 from microsoft_teams.api.activities import Activity as ValidatedActivity
@@ -549,11 +550,26 @@ def _validate_activity(activity_dict: dict[str, Any]) -> Any:
     Teams can send activity types, actions and names the SDK has no model for yet (for example `endOfConversation`,
     `trace`, `handoff`, or an unlisted event or invoke name). Those fail only on the discriminator, so they are
     validated as the generic activity model instead, and still reach `on_activity` rather than failing the request.
-    An activity that fails for any other reason, such as a missing required field, still raises.
+    They become an `UnrecognizedActivity`, which reaches `on_activity` and middleware but no typed route.
+
+    An activity that fails for any other reason, such as a missing required field or a discriminator (`type`,
+    `name`, `action`, `valueType`) that isn't a string, still raises.
     """
     try:
         return ActivityTypeAdapter.validate_python(activity_dict)
     except ValidationError as error:
         if not any(detail["type"] == "union_tag_invalid" for detail in error.errors()):
             raise
-        return ActivityBase.model_validate(activity_dict)
+        if not _has_string_discriminators(activity_dict):
+            raise
+        return UnrecognizedActivity.model_validate(activity_dict)
+
+
+_DISCRIMINATOR_KEYS = ("type", "name", "action", "valueType")
+
+
+def _has_string_discriminators(activity_dict: dict[str, Any]) -> bool:
+    """Whether `type` is a string and each other discriminator, when present, is one too."""
+    if not isinstance(activity_dict.get("type"), str):
+        return False
+    return all(isinstance(activity_dict[key], str) for key in _DISCRIMINATOR_KEYS[1:] if key in activity_dict)

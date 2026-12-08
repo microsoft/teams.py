@@ -9,8 +9,8 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from microsoft_teams.api import TokenProtocol
-from microsoft_teams.api.activities import Activity
+from microsoft_teams.api import TokenProtocol, UnrecognizedActivity
+from microsoft_teams.api.activities import Activity, EventActivity
 from microsoft_teams.apps import App
 from microsoft_teams.apps.events import ActivityEvent, CoreActivity
 from microsoft_teams.apps.routing.activity_context import ActivityContext
@@ -70,6 +70,7 @@ async def test_unrecognized_activity_reaches_on_activity(fields: dict[str, Any])
 
     assert result.status == 200
     assert len(seen) == 1
+    assert isinstance(seen[0], UnrecognizedActivity)
     assert seen[0].type == fields["type"]
     assert seen[0].id == "activity-1"
 
@@ -81,3 +82,48 @@ async def test_recognized_activity_missing_a_required_field_still_fails() -> Non
 
     with pytest.raises(ValidationError):
         await _process(payload)
+
+
+@pytest.mark.asyncio
+async def test_unrecognized_event_skips_typed_event_handlers() -> None:
+    app = App(storage=MagicMock(), client_id="test-client-id", client_secret="test-secret")
+    calls: list[str] = []
+
+    @app.on_event
+    async def on_event(ctx: ActivityContext[EventActivity]) -> None:
+        calls.append("on_event")
+
+    @app.on_activity
+    async def on_activity(ctx: ActivityContext[Activity]) -> None:
+        calls.append(f"on_activity:{type(ctx.activity).__name__}")
+
+    token = MagicMock(spec=TokenProtocol)
+    token.service_url = "https://service.url"
+    with patch("microsoft_teams.apps.app_process.ApiClient") as api_client:
+        api = MagicMock()
+        api.users.token.get = AsyncMock(side_effect=Exception("no token"))
+        api.clone.return_value = api
+        api_client.return_value = api
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            result = await app.activity_processor.process_activity(
+                [],
+                ActivityEvent(
+                    body=CoreActivity.model_validate(_payload(type="event", name="application/vnd.unknown")),
+                    token=token,
+                ),
+            )
+
+    assert result.status == 200
+    assert calls == ["on_activity:UnrecognizedActivity"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fields",
+    [{"type": 123}, {"type": "event", "name": 5}, {"type": "installationUpdate", "action": ["add"]}],
+    ids=["int-type", "int-name", "list-action"],
+)
+async def test_non_string_discriminator_still_fails(fields: dict[str, Any]) -> None:
+    with pytest.raises(ValidationError):
+        await _process(_payload(**fields))

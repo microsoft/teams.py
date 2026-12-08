@@ -26,6 +26,7 @@ from .message import *  # noqa: F403
 from .message import MessageActivities
 from .sent_activity import SentActivity
 from .typing import TypingActivity, TypingActivityInput
+from .unrecognized import UnrecognizedActivity
 
 Activity = Annotated[
     Union[
@@ -60,6 +61,7 @@ __all__: list[str] = [
     "InstallUpdateActivity",
     "TypingActivity",
     "TypingActivityInput",
+    "UnrecognizedActivity",
     "ConversationEventType",
     "InvokeActivity",
     "ActivityParams",

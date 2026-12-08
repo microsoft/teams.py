@@ -3,7 +3,7 @@ Copyright (c) Microsoft Corporation. All rights reserved.
 Licensed under the MIT License.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable, Dict, Optional, Type, cast
 
 from microsoft_teams.api import (
@@ -61,6 +61,7 @@ from microsoft_teams.api import (
     TaskModuleInvokeResponse,
     TypingActivity,
     UninstalledActivity,
+    UnrecognizedActivity,
 )
 
 RouteSelector = Callable[[ActivityBase], bool]
@@ -675,3 +676,19 @@ ACTIVITY_ROUTES: Dict[str, ActivityConfig] = {
         output_model=None,
     ),
 }
+
+
+def _skip_unrecognized(selector: RouteSelector) -> RouteSelector:
+    """Wrap a typed route's selector so it never matches an `UnrecognizedActivity`."""
+
+    def wrapped(activity: ActivityBase) -> bool:
+        return not isinstance(activity, UnrecognizedActivity) and selector(activity)
+
+    return wrapped
+
+
+# An unrecognized activity reaches only the catch-all `activity` route; every typed route skips it, since its handler
+# expects a model the activity doesn't have.
+for _name, _config in list(ACTIVITY_ROUTES.items()):
+    if _name != "activity":
+        ACTIVITY_ROUTES[_name] = replace(_config, selector=_skip_unrecognized(_config.selector))
