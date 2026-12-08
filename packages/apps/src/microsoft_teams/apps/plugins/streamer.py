@@ -120,6 +120,10 @@ class StreamerProtocol(Protocol):
         """
         Finalize the current streamed message.
 
+        A classified terminal or Plan-conflict rejection before a stream ID is assigned raises once.
+        Later closes do not resend or report that rejected cycle again.
+        The next emit or update starts a fresh cycle without the rejected content.
+
         Closing is idempotent until the next emit or update. Emitting or
         updating after close starts a new streamed message using the same
         stream instance.

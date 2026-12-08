@@ -32,7 +32,8 @@ from microsoft_teams.apps.plugins import (
     StreamTimedOutError,
     TerminalStreamError,
 )
-from microsoft_teams.apps.plugins.streamer import StreamCancelledError, StreamerProtocol
+from microsoft_teams.apps.plugins.streamer import PlanConflictStreamError, StreamCancelledError, StreamerProtocol
+from microsoft_teams.cards import AdaptiveCard, TextBlock
 from microsoft_teams.common import ExperimentalWarning
 from microsoft_teams.common.http import Client, ClientOptions
 
@@ -220,6 +221,197 @@ class TestHttpStream:
             await self._run_scheduled_flushes(scheduled)
             assert call_count == 8
             await stream.close()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("rejection_type", [TerminalStreamError, StreamNotAllowedError, PlanConflictStreamError])
+    @pytest.mark.parametrize("first_operation", ["emit", "update"])
+    @pytest.mark.parametrize("restart", ["emit", "update"])
+    @pytest.mark.parametrize("queue_after_rejection", [False, True])
+    async def test_rejected_start_raises_once_and_restarts_cleanly(
+        self, http_stream, rejection_type, first_operation, restart, queue_after_rejection
+    ):
+        error = (
+            PlanConflictStreamError(
+                "Plan conflict", request=Request("POST", "https://example.com"), response=Response(409)
+            )
+            if rejection_type is PlanConflictStreamError
+            else rejection_type("Rejected startup")
+        )
+        create = AsyncMock(side_effect=error)
+        http_stream._client.conversations.create_activity = create
+        on_close = MagicMock()
+        http_stream.on_close(on_close)
+        if first_operation == "update":
+            http_stream.update("Rejected status")
+        http_stream.emit(
+            MessageActivityInput(text="Rejected answer")
+            .add_card(AdaptiveCard(body=[TextBlock(text="Rejected card")]))
+            .with_channel_data(ChannelData.model_validate({"tenant": {"id": "rejected-tenant"}}))
+        )
+        await http_stream._pending
+        if queue_after_rejection:
+            http_stream.emit("Queued after rejection")
+            await http_stream._pending
+
+        with pytest.raises(rejection_type) as caught:
+            await asyncio.wait_for(http_stream.close(), timeout=1)
+        assert caught.value is error
+        assert not http_stream.closed
+        assert await http_stream.close() is None
+        create.assert_awaited_once()
+        on_close.assert_not_called()
+
+        create.side_effect = lambda conversation_id, activity: SentActivity(id="fresh-stream", activity_params=activity)
+        if restart == "update":
+            http_stream.update("Fresh status")
+            await http_stream._pending
+            assert await http_stream.close() is None
+            on_close.assert_not_called()
+        http_stream.emit("Fresh answer")
+        result = await asyncio.wait_for(http_stream.close(), timeout=1)
+
+        assert result is not None
+        assert result.id == "fresh-stream"
+        assert result.activity_params.text == "Fresh answer"
+        assert not result.activity_params.attachments
+        assert await http_stream.close() is result
+        fresh = [call.args[1] for call in create.await_args_list[1:]]
+        assert fresh[0].id is None
+        assert fresh[0].text == ("Fresh status" if restart == "update" else "Fresh answer")
+        assert fresh[0].entities[0].stream_sequence == 1
+        assert all(activity.channel_data.tenant is None for activity in fresh)
+        on_close.assert_called_once_with(result)
+
+    @pytest.mark.asyncio
+    async def test_rejected_start_wakes_two_waiting_closes_after_retirement(self, http_stream):
+        started = asyncio.Event()
+        release = asyncio.Event()
+        reported = asyncio.Event()
+        waiting = asyncio.Queue()
+        error = TerminalStreamError("Rejected startup")
+
+        async def send(conversation_id, activity):
+            started.set()
+            await release.wait()
+            raise error
+
+        create = AsyncMock(side_effect=send)
+        http_stream._client.conversations.create_activity = create
+        on_close = MagicMock()
+        http_stream.on_close(on_close)
+        http_stream.emit("Rejected answer")
+        pending = http_stream._pending
+        await asyncio.wait_for(started.wait(), timeout=1)
+        http_stream.emit("Queued while sending")
+        wait = http_stream._state_changed.wait
+        wait_count = 0
+
+        async def observe_wait():
+            nonlocal wait_count
+            wait_count += 1
+            ordinal = wait_count
+            waiting.put_nowait(ordinal)
+            await wait()
+            if ordinal == 2:
+                await reported.wait()
+
+        async def first_close():
+            try:
+                return await http_stream.close()
+            finally:
+                reported.set()
+
+        with patch.object(http_stream._state_changed, "wait", side_effect=observe_wait):
+            closes = [asyncio.create_task(first_close()), asyncio.create_task(http_stream.close())]
+            try:
+                assert await asyncio.wait_for(waiting.get(), timeout=1) == 1
+                assert await asyncio.wait_for(waiting.get(), timeout=1) == 2
+                release.set()
+                await pending
+                results = await asyncio.wait_for(asyncio.gather(*closes, return_exceptions=True), timeout=1)
+            finally:
+                release.set()
+                for task in closes:
+                    task.cancel()
+                await asyncio.gather(*closes, return_exceptions=True)
+
+        assert results[0] is error
+        assert results[1] is None
+        assert await http_stream.close() is None
+        create.assert_awaited_once()
+        on_close.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failure", [400, 429, 500, "socket"])
+    async def test_unclassified_start_failure_keeps_accumulated_text_recovery(self, http_stream, failure, caplog):
+        error = OSError("Socket failed") if failure == "socket" else _http_error(failure)
+        attempts = 0
+
+        async def send(conversation_id, activity):
+            nonlocal attempts
+            attempts += 1
+            if attempts <= 8:
+                raise error
+            return SentActivity(id="recovered-stream", activity_params=activity)
+
+        create = AsyncMock(side_effect=send)
+        http_stream._client.conversations.create_activity = create
+        with patch("microsoft_teams.apps.utils.retry.asyncio.sleep", new_callable=AsyncMock) as sleep:
+            http_stream.emit("First")
+            with pytest.raises(type(error)) as caught:
+                await http_stream._pending
+            assert caught.value is error
+            assert attempts == 8
+            assert sleep.await_count == 7
+            assert "Final attempt failed." in caplog.text
+            assert await http_stream.close() is None
+
+            http_stream.emit(" second")
+            result = await asyncio.wait_for(http_stream.close(), timeout=1)
+
+        assert result is not None
+        assert result.activity_params.text == "First second"
+        assert result.id == "recovered-stream"
+        assert attempts == 10
+        assert create.await_args_list[8].args[1].text == "First second"
+
+    @pytest.mark.asyncio
+    async def test_recognized_first_timeout_keeps_existing_empty_close(self, http_stream):
+        error = HTTPStatusError(
+            "Forbidden",
+            request=Request("POST", "https://example.com"),
+            response=Response(
+                403, json={"error": {"message": "Content stream finished due to exceeded streaming time."}}
+            ),
+        )
+        create = AsyncMock(side_effect=error)
+        http_stream._client.conversations.create_activity = create
+        http_stream.emit("Answer")
+        await http_stream._pending
+
+        assert http_stream.timed_out
+        assert await http_stream.close() is None
+        create.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_classified_failure_after_id_keeps_existing_task_and_final_behavior(self, http_stream):
+        http_stream.emit("First")
+        await http_stream._pending
+        create = http_stream._client.conversations.create_activity
+        error = TerminalStreamError("Later failure")
+        rejected = AsyncMock(side_effect=error)
+        http_stream._client.conversations.create_activity = rejected
+        http_stream.emit(" second")
+        with pytest.raises(TerminalStreamError) as caught:
+            await http_stream._pending
+        assert caught.value is error
+        rejected.assert_awaited_once()
+
+        http_stream._client.conversations.create_activity = create
+        result = await asyncio.wait_for(http_stream.close(), timeout=1)
+        assert result is not None
+        assert result.id == "activity-1"
+        assert result.activity_params.text == "First second"
 
     @pytest.mark.asyncio
     async def test_stream_update_status_sends_typing_activity(

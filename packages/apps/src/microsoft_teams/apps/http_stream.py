@@ -112,6 +112,7 @@ class HttpStream(StreamerProtocol):
 
     def _reset_current_stream(self) -> None:
         """Reset per-message state for the current stream cycle."""
+        self._first_request_failure: Optional[Union[TerminalStreamError, PlanConflictStreamError]] = None
         self._retired = False
         self._index = 1
         self._id: Optional[str] = None
@@ -221,6 +222,8 @@ class HttpStream(StreamerProtocol):
 
         async def _poll():
             while self._queue or not self._id or self._lock.locked():
+                if self._first_request_failure is not None or self._retired:
+                    return
                 await self._state_changed.wait()
                 self._state_changed.clear()
 
@@ -233,6 +236,10 @@ class HttpStream(StreamerProtocol):
     async def close(self) -> Optional[SentActivity]:
         """
         Finalize the current streamed message.
+
+        A classified terminal or Plan-conflict rejection before a stream ID is assigned raises once.
+        Later closes do not resend or report that rejected cycle again.
+        The next emit or update starts a fresh cycle without the rejected content.
 
         Closing is idempotent until the next emit or update. Emitting or
         updating after close starts a new streamed message using the same
@@ -250,12 +257,19 @@ class HttpStream(StreamerProtocol):
             logger.debug("failed stream cycle already retired, nothing to close")
             return None
 
-        if self._index == 1 and not self._queue and not self._lock.locked():
+        if self._first_request_failure is None and self._index == 1 and not self._queue and not self._lock.locked():
             logger.debug("stream has no content to send, returning None")
             return None
 
         # Wait until _id is set, queue is empty, and no flush is in progress
         result = await self._wait_for_id_and_queue()
+        if self._retired:
+            return None
+        if self._first_request_failure is not None:
+            error = self._first_request_failure
+            self._reset_current_stream()
+            self._retired = True
+            raise error
         if not result:
             logger.warning(
                 "Timeout while waiting for _id to be set, queue to be empty, and flush to complete, cannot close stream"
@@ -350,7 +364,7 @@ class HttpStream(StreamerProtocol):
         await self._lock.acquire()
 
         try:
-            if not self._queue:
+            if not self._queue or self._first_request_failure is not None:
                 return
             if self._timeout is not None:
                 self._timeout.cancel()
@@ -403,6 +417,11 @@ class HttpStream(StreamerProtocol):
             if self._queue and not self._timeout:
                 self._timeout = asyncio.get_running_loop().call_later(0.5, lambda: asyncio.create_task(self._flush()))
 
+        except (TerminalStreamError, PlanConflictStreamError) as error:
+            if self._id is not None:
+                raise
+            self._first_request_failure = error
+            logger.exception("Stream startup rejected")
         finally:
             # Reset flushing flag so future emits can trigger another flush
             self._pending = None

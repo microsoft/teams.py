@@ -38,7 +38,7 @@ from microsoft_teams.apps.app_process import ActivityProcessor
 from microsoft_teams.apps.events import CoreActivity
 from microsoft_teams.apps.files import FileCredentialError, FileSharePointTokenError
 from microsoft_teams.apps.plugins import PluginBase
-from microsoft_teams.apps.plugins.streamer import PlanConflictStreamError
+from microsoft_teams.apps.plugins.streamer import PlanConflictStreamError, TerminalStreamError
 from microsoft_teams.apps.routing.router import ActivityHandler, ActivityRouter
 from microsoft_teams.apps.state import TurnState, TurnStateContainer, TurnStateLoader, TurnStateSealedError
 from microsoft_teams.apps.token_provider import AppTokenProvider
@@ -1146,6 +1146,66 @@ class TestActivityProcessor:
         assert event.activity.activity_params.reply_to_id == "inbound-id"
         plugin.on_activity_sent.assert_awaited_once()
         assert sent.empty()
+
+    @pytest.mark.parametrize("handled", [False, True])
+    async def test_first_stream_rejection_reaches_cleanup_without_replaying_handled_close(
+        self, activity_processor, handled
+    ):
+        requests = []
+        caught = []
+        rejection = httpx2.Response(403, json={"error": {"message": "Reply chain not supported in this conversation"}})
+
+        def handle(request):
+            requests.append(request)
+            return rejection
+
+        events = EventEmitter[str]()
+        on_error = MagicMock()
+        on_sent = MagicMock()
+        on_close = MagicMock()
+        events.on("error", on_error)
+        events.on("activity_sent", on_sent)
+        activity_processor.event_manager = EventManager(events)
+        activity_processor.fetch_user_token = False
+        activity_processor.token_provider.get_app_token.return_value = None
+
+        async def handler(ctx):
+            assert isinstance(ctx.stream, HttpStream)
+            ctx.stream.on_close(on_close)
+            ctx.stream.emit("Rejected answer")
+            if handled:
+                try:
+                    await ctx.stream.close()
+                except TerminalStreamError as error:
+                    caught.append(error)
+
+        activity_processor.router = ActivityRouter()
+        activity_processor.router.add_handler(lambda activity: activity.type == "message", handler)
+        token = MagicMock(spec=TokenProtocol)
+        token.service_url = "https://service.url"
+        event = ActivityEvent(body=CoreActivity.model_validate(_message_activity().model_dump()), token=token)
+        async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as http:
+            activity_processor.http_client = Client(_http=http)
+            if handled:
+                response = await asyncio.wait_for(activity_processor.process_activity([], event), timeout=1)
+                assert response.status == 200
+                on_error.assert_not_called()
+                assert len(caught) == 1
+                error = caught[0]
+            else:
+                with pytest.raises(TerminalStreamError) as raised:
+                    await asyncio.wait_for(activity_processor.process_activity([], event), timeout=1)
+                error = raised.value
+                on_error.assert_called_once()
+                assert on_error.call_args.args[0].error is error
+
+        assert isinstance(error.__cause__, httpx2.HTTPStatusError)
+        assert error.__cause__.response is rejection
+        assert len(requests) == 1
+        assert requests[0].method == "POST"
+        assert json.loads(requests[0].content)["type"] == "typing"
+        on_sent.assert_not_called()
+        on_close.assert_not_called()
 
     async def test_caught_final_plan_conflict_does_not_fail_processor_cleanup(self, activity_processor):
         requests = []
