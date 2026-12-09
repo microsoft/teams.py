@@ -34,15 +34,21 @@ STREAM_MESSAGES = [
 
 FIRST_STREAM_MESSAGES = [
     "[stream 1] Starting the first streamed response. ",
-    "[stream 1] This is using the default ctx.stream instance. ",
-    "[stream 1] Next the handler will close the current streamed message.",
+    "[stream 1] Created streams use thread placement by default. ",
+    "[stream 1] The handler explicitly closes this stream before starting the next one.",
 ]
 
 SECOND_STREAM_MESSAGES = [
-    "[stream 2] Reusing ctx.stream after emit reopens the closed stream. ",
-    "[stream 2] This should render after stream 1's final Adaptive Card message. ",
-    "[stream 2] The app processor will close this stream when the handler returns.",
+    "[stream 2] This independent stream uses match_level placement. ",
+    "[stream 2] In a chat this stays at the user's level; in a channel both streams stay in the post's thread. ",
+    "[stream 2] The handler explicitly closes this stream too.",
 ]
+
+PLACEMENT_STREAM_MESSAGES = [
+    "first part. ",
+]
+
+STREAM_FINAL_MESSAGE = "Final part."
 
 EXTENDED_MARKDOWN_MESSAGES = [
     "**Extended markdown stream** — rendering features plain markdown can't:\n\n",
@@ -68,11 +74,16 @@ def should_send_simple_card(text: str | None) -> bool:
     return "simple card" in normalized
 
 
-def create_simple_card() -> AdaptiveCard:
+def should_run_concurrent_streams(text: str | None) -> bool:
+    normalized = (text or "").lower().replace("-", " ")
+    return "concurrent streams" in normalized
+
+
+def create_simple_card(title: str = "Simple Adaptive Card") -> AdaptiveCard:
     return AdaptiveCard(
         version="1.4",
         body=[
-            TextBlock(text="Simple Adaptive Card", weight="Bolder", size="Large", wrap=True),
+            TextBlock(text=title, weight="Bolder", size="Large", wrap=True),
             TextBlock(text="If you can see this card, basic Adaptive Card delivery is working.", wrap=True),
         ],
     )
@@ -89,29 +100,54 @@ async def handle_message(ctx: ActivityContext[MessageActivity]):
         logger.info("Sent simple adaptive card: %s", sent_card.id)
         return
 
+    if should_run_concurrent_streams(ctx.activity.text):
+        matching = ctx.stream.create(placement="match_level")
+        ctx.stream.update("Default stream: preparing a response...")
+        matching.update("Match-level child: preparing a response...")
+
+        for message in PLACEMENT_STREAM_MESSAGES:
+            await asyncio.sleep(1)
+            ctx.stream.emit(f"Default stream: {message}")
+            matching.emit(f"Match-level child: {message}")
+
+        await asyncio.sleep(1)
+        ctx.stream.emit(
+            MessageActivityInput(text=STREAM_FINAL_MESSAGE).add_card(create_simple_card("Default stream card"))
+        )
+        matching.emit(
+            MessageActivityInput(text=STREAM_FINAL_MESSAGE).add_card(create_simple_card("Match-level child card"))
+        )
+        # The default also closes automatically on normal return.
+        # Created streams require explicit close.
+        await asyncio.gather(ctx.stream.close(), matching.close())
+        return
+
     if should_run_multi_stream(ctx.activity.text):
-        ctx.stream.update("Starting stream 1...")
+        first = ctx.stream.create()
+        first.update("Starting stream 1...")
         await asyncio.sleep(1)
 
         for message in FIRST_STREAM_MESSAGES:
             await asyncio.sleep(0.5)
-            ctx.stream.emit(message)
+            first.emit(message)
 
         card_message = MessageActivityInput(text="Adaptive Card emitted as part of stream 1.").add_card(
             create_simple_card()
         )
-        ctx.stream.emit(card_message)
-        sent_message = await ctx.stream.close()
+        first.emit(card_message)
+        sent_message = await first.close()
         if sent_message:
             logger.info("Sent stream 1 final message with adaptive card: %s", sent_message.id)
         await asyncio.sleep(2)
 
-        ctx.stream.update("Starting stream 2...")
+        second = ctx.stream.create(placement="match_level")
+        second.update("Starting stream 2...")
         await asyncio.sleep(1)
 
         for message in SECOND_STREAM_MESSAGES:
             await asyncio.sleep(0.5)
-            ctx.stream.emit(message)
+            second.emit(message)
+        await second.close()
         return
 
     if should_run_extended_markdown(ctx.activity.text):
@@ -133,7 +169,9 @@ async def handle_message(ctx: ActivityContext[MessageActivity]):
 
     # Add suggested actions to the final message
     ctx.stream.emit(
-        MessageActivityInput().with_suggested_actions(
+        MessageActivityInput()
+        .add_card(create_simple_card())
+        .with_suggested_actions(
             SuggestedActions(
                 to=[ctx.activity.from_.id],
                 actions=[
