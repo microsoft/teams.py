@@ -8,14 +8,39 @@ from typing import Awaitable, Callable, Optional, Union
 from microsoft_teams.api import MessageActivityInput, SentActivity, TextFormat, TypingActivityInput
 from typing_extensions import deprecated
 
+from .plugins.context_streamer import ContextStreamerProtocol, StreamPlacement
 from .plugins.streamer import StreamerProtocol
 
 
-class ContextStreamer(StreamerProtocol):
-    """Delegate the context's default stream operations to its underlying transport."""
+class ContextStreamer(ContextStreamerProtocol):
+    """Delegate default stream operations and create independent caller-managed streams."""
 
-    def __init__(self, stream: StreamerProtocol) -> None:
+    def __init__(self, stream: StreamerProtocol, create_stream: Callable[[StreamPlacement], StreamerProtocol]) -> None:
         self._stream = stream
+        self._create_stream = create_stream
+        self._stream_created_handler: Optional[Callable[[StreamerProtocol], None]] = None
+
+    def create(self, *, placement: StreamPlacement = "thread") -> StreamerProtocol:
+        """Create a separate caller-managed stream, defaulting to thread placement.
+
+        The stream is not automatically closed when the handler returns.
+        Its successful sends notify app outgoing listeners when created through an app context.
+
+        Raises:
+            ValueError: If the supplied placement is unsupported.
+        """
+        if placement not in ("thread", "match_level"):
+            raise ValueError(f"Unsupported stream placement: {placement}")
+        stream = self._create_stream(placement)
+        if self._stream_created_handler is not None:
+            self._stream_created_handler(stream)
+        return stream
+
+    def _on_stream_created(self, handler: Callable[[StreamerProtocol], None]) -> None:
+        """Attach the app's child subscription hook once, without replacing an existing hook."""
+        if self._stream_created_handler is not None:
+            raise RuntimeError("The stream creation handler is already registered.")
+        self._stream_created_handler = handler
 
     @property
     @deprecated("canceled is deprecated. Teams no longer supports stopping a stream.", category=None)

@@ -8,7 +8,7 @@ import asyncio
 import json
 import logging
 import warnings
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from typing import Any, Iterator
 from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
@@ -42,6 +42,7 @@ from microsoft_teams.apps.plugins.streamer import PlanConflictStreamError, Termi
 from microsoft_teams.apps.routing.router import ActivityHandler, ActivityRouter
 from microsoft_teams.apps.state import TurnState, TurnStateContainer, TurnStateLoader, TurnStateSealedError
 from microsoft_teams.apps.token_provider import AppTokenProvider
+from microsoft_teams.cards import AdaptiveCard, TextBlock
 from microsoft_teams.common import Client, EventEmitter, LocalStorage
 from opentelemetry import baggage
 
@@ -967,6 +968,292 @@ class TestActivityProcessor:
             await close_handler(sent)
 
         assert activity_processor.event_manager.on_activity_sent.call_count == 2
+
+    @pytest.fixture
+    def stream_turn(self, activity_processor):
+        @asynccontextmanager
+        async def run(handler, on_request=None):
+            requests = []
+
+            async def handle(request):
+                payload = json.loads(request.content)
+                requests.append((request.method, request.url.path, payload))
+                if on_request is not None:
+                    response = await on_request(request, payload)
+                    if response is not None:
+                        return response
+                return (
+                    httpx2.Response(202)
+                    if payload.get("id")
+                    else httpx2.Response(201, json={"id": f"stream-{len(requests)}"})
+                )
+
+            events = EventEmitter[str]()
+            sent = asyncio.Queue()
+            errors = []
+            events.on("activity_sent", sent.put_nowait)
+            events.on("error", lambda event: errors.append(event.error))
+            activity_processor.event_manager = EventManager(events)
+            activity_processor.fetch_user_token = False
+            activity_processor.token_provider.get_app_token.return_value = None
+            activity_processor.router = ActivityRouter()
+            activity_processor.router.add_handler(lambda activity: activity.type == "message", handler)
+            token = MagicMock(spec=TokenProtocol)
+            token.service_url = "https://service.url"
+            body = _message_activity("100").model_dump(by_alias=True, exclude_none=True)
+            body["conversation"]["conversationType"] = "personal"
+            body["channelData"] = {"chat": {"id": "chat-id"}, "replyChain": {"id": "100"}}
+            event = ActivityEvent(body=CoreActivity.model_validate(body), token=token)
+            plugin = MagicMock(spec=PluginBase)
+            async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as http:
+                activity_processor.http_client = Client(_http=http)
+                yield activity_processor, event, requests, sent, errors, plugin
+
+        return run
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("reply_mode", ["combined", "quote", "thread"])
+    @pytest.mark.parametrize("sequential", [False, True])
+    async def test_created_streams_keep_placement_events_and_explicit_closes_independent(
+        self, stream_turn, reply_mode, sequential
+    ):
+        default_events = MagicMock()
+        child_closed = MagicMock()
+
+        async def handler(ctx):
+            ctx.stream.on_chunk(default_events)
+            ctx.stream.on_close(default_events)
+            ctx.stream.create()
+            await ctx.plan().complete("Standalone plan")
+            threaded = ctx.stream.create()
+            matching = ctx.stream.create(placement="match_level")
+            threaded.on_close(child_closed)
+            threaded.emit(
+                ctx.plan().completion().with_text("Threaded").add_card(AdaptiveCard(body=[TextBlock(text="Card")]))
+            )
+            if sequential:
+                await threaded.close()
+            matching.emit("Matching")
+            if sequential:
+                await matching.close()
+            else:
+                await asyncio.gather(threaded.close(), matching.close())
+
+        async with stream_turn(handler) as (processor, event, requests, sent, errors, plugin):
+            processor.reply_mode = reply_mode
+            assert (await processor.process_activity([plugin], event)).status == 200
+            notifications = [await asyncio.wait_for(sent.get(), timeout=1) for _ in range(5)]
+
+        assert errors == []
+        assert sent.empty()
+        plugin.on_activity_sent.assert_awaited()
+        assert plugin.on_activity_sent.await_count == 5
+        default_events.assert_not_called()
+        child_closed.assert_called_once()
+        for text, path in (
+            ("Threaded", "/v3/conversations/chat-id/replyChains/100"),
+            ("Matching", "/v3/conversations/conv-789/activities"),
+        ):
+            payloads = [payload for method, route, payload in requests if route == path and payload["text"] == text]
+            assert [payload["type"] for payload in payloads] == ["typing", "message"]
+            assert "id" not in payloads[0]
+            assert payloads[1]["id"]
+            assert len([item for item in notifications if item.activity.activity_params.text == text]) == 2
+        final = next(
+            payload for _, _, payload in requests if payload["type"] == "message" and payload["text"] == "Threaded"
+        )
+        assert final["attachments"][0]["contentType"] == "application/vnd.microsoft.card.adaptive"
+        assert {"type": "planInfo", "planType": "complete"} in final["entities"]
+        standalone = [(route, payload) for _, route, payload in requests if payload["text"] == "Standalone plan"]
+        assert standalone[0][0] == "/v3/conversations/conv-789/activities"
+        assert all(item.conversation_ref.activity_id == "100" for item in notifications)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("reject_child", [False, True])
+    async def test_default_auto_closes_but_children_remain_caller_managed_after_the_turn(
+        self, stream_turn, reject_child
+    ):
+        saved = {}
+        default_events = MagicMock()
+
+        async def reject(request, payload):
+            if reject_child and payload["text"] == "Unclosed child":
+                return httpx2.Response(403, json={"error": {"message": "Rejected startup"}})
+
+        async def handler(ctx):
+            saved["context"] = ctx
+            ctx.stream.on_chunk(default_events)
+            ctx.stream.on_close(default_events)
+            ctx.stream.emit("Default")
+            ctx.stream.create()
+            saved["child"] = ctx.stream.create()
+            saved["child"].emit("Unclosed child")
+
+        async with stream_turn(handler, reject) as (processor, event, requests, sent, errors, plugin):
+            assert (await processor.process_activity([plugin], event)).status == 200
+            for _ in range(2 if reject_child else 3):
+                await asyncio.wait_for(sent.get(), timeout=1)
+            assert [payload["type"] for _, _, payload in requests if payload["text"] == "Default"] == [
+                "typing",
+                "message",
+            ]
+            assert [payload["type"] for _, _, payload in requests if payload["text"] == "Unclosed child"] == ["typing"]
+            assert saved["context"].stream.closed
+            assert not saved["child"].closed
+            assert default_events.call_count == 2
+            count = len(requests)
+            after = saved["context"].stream.create()
+            assert len(requests) == count
+            after.emit("After turn")
+            await after.close()
+            if reject_child:
+                with pytest.raises(TerminalStreamError):
+                    await saved["child"].close()
+            else:
+                await saved["child"].close()
+            for _ in range(2 if reject_child else 3):
+                await asyncio.wait_for(sent.get(), timeout=1)
+
+        assert errors == []
+        assert sent.empty()
+        assert default_events.call_count == 2
+        assert plugin.on_activity_sent.await_count == (4 if reject_child else 6)
+        later = [(route, payload) for _, route, payload in requests if payload["text"] == "After turn"]
+        assert [payload["type"] for _, payload in later] == ["typing", "message"]
+        assert all(route == "/v3/conversations/chat-id/replyChains/100" for route, _ in later)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("kind", ["created", "default"])
+    async def test_caught_ordinary_final_failure_is_retried_only_for_the_default(self, stream_turn, kind):
+        caught = []
+
+        async def reject(request, payload):
+            if payload["type"] == "message" and payload["text"] == "Rejected final":
+                return httpx2.Response(400, json={"error": {"message": "Rejected final"}})
+
+        async def handler(ctx):
+            stream = ctx.stream.create() if kind == "created" else ctx.stream
+            stream.emit("Rejected final")
+            try:
+                await stream.close()
+            except httpx2.HTTPStatusError as error:
+                caught.append(error)
+
+        async with stream_turn(handler, reject) as (processor, event, requests, _, errors, plugin):
+            with patch("microsoft_teams.apps.utils.retry.asyncio.sleep", new_callable=AsyncMock) as sleep:
+                if kind == "default":
+                    with pytest.raises(httpx2.HTTPStatusError) as raised:
+                        await processor.process_activity([plugin], event)
+                    assert errors == [raised.value]
+                else:
+                    assert (await processor.process_activity([plugin], event)).status == 200
+                    assert errors == []
+
+        assert len(caught) == 1
+        assert [payload["type"] for _, _, payload in requests] == ["typing"] + ["message"] * (
+            5 if kind == "created" else 10
+        )
+        assert sleep.await_count == (4 if kind == "created" else 8)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("reuse", [False, True])
+    async def test_caught_child_start_rejection_is_not_reported_by_turn_cleanup(self, stream_turn, reuse):
+        caught = []
+
+        async def reject(request, payload):
+            if payload["text"] == "Rejected child":
+                return httpx2.Response(403, json={"error": {"message": "Rejected child"}})
+
+        async def handler(ctx):
+            child = ctx.stream.create()
+            child.emit("Rejected child")
+            try:
+                await child.close()
+            except TerminalStreamError as error:
+                caught.append(error)
+            if reuse:
+                child.emit("Recovered")
+                await child.close()
+
+        async with stream_turn(handler, reject) as (processor, event, requests, _, errors, plugin):
+            assert (await processor.process_activity([plugin], event)).status == 200
+
+        assert errors == []
+        assert len(caught) == 1
+        assert len([payload for _, _, payload in requests if payload["text"] == "Rejected child"]) == 1
+        assert len([payload for _, _, payload in requests if payload["text"] == "Recovered"]) == (2 if reuse else 0)
+
+    @pytest.mark.asyncio
+    async def test_uncaught_explicit_child_close_failure_uses_the_existing_handler_error_path(self, stream_turn):
+        caught = []
+
+        async def reject(request, payload):
+            if payload["text"] == "Rejected child":
+                return httpx2.Response(403, json={"error": {"message": "Rejected child"}})
+
+        async def handler(ctx):
+            ctx.stream.emit("Unfinalized default")
+            child = ctx.stream.create()
+            child.emit("Rejected child")
+            try:
+                await child.close()
+            except TerminalStreamError as error:
+                caught.append(error)
+                raise
+
+        async with stream_turn(handler, reject) as (processor, event, requests, _, errors, plugin):
+            with pytest.raises(TerminalStreamError) as raised:
+                await processor.process_activity([plugin], event)
+
+        assert caught == errors == [raised.value]
+        assert len(requests) == 2
+        assert all(payload["type"] == "typing" for _, _, payload in requests)
+
+    @pytest.mark.asyncio
+    async def test_overlapping_turns_do_not_share_factory_streams_or_default_cleanup(self, stream_turn):
+        second_started = asyncio.Event()
+        release_second = asyncio.Event()
+
+        async def handler(ctx):
+            ctx.stream.emit(f"Default {ctx.activity.id}")
+            child = ctx.stream.create()
+            child.emit(f"Child {ctx.activity.id}")
+            if ctx.activity.id == "200":
+                second_started.set()
+                await release_second.wait()
+            else:
+                await second_started.wait()
+            await child.close()
+
+        async with stream_turn(handler) as (processor, event, requests, sent, errors, plugin):
+            body = event.body.model_dump(by_alias=True, exclude_none=True)
+            body["id"] = "200"
+            body["channelData"] = {"chat": {"id": "chat-id"}, "replyChain": {"id": "200"}}
+            second = ActivityEvent(body=CoreActivity.model_validate(body), token=event.token)
+            tasks = [asyncio.create_task(processor.process_activity([plugin], item)) for item in (event, second)]
+            try:
+                assert (await asyncio.wait_for(tasks[0], timeout=1)).status == 200
+                assert not tasks[1].done()
+                held = [payload for _, _, payload in requests if payload["text"].endswith("200")]
+                assert len(held) == 2
+                assert all(payload["type"] == "typing" for payload in held)
+                release_second.set()
+                assert (await asyncio.wait_for(tasks[1], timeout=1)).status == 200
+                for _ in range(8):
+                    await asyncio.wait_for(sent.get(), timeout=1)
+            finally:
+                release_second.set()
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+        assert errors == []
+        assert sent.empty()
+        for activity_id in ("100", "200"):
+            child = [payload for _, route, payload in requests if route.endswith(f"/replyChains/{activity_id}")]
+            assert len(child) == 2
+            assert child[1]["id"]
+            assert all(payload["text"] == f"Child {activity_id}" for payload in child)
 
     @pytest.fixture
     async def plan_context(self, activity_processor):

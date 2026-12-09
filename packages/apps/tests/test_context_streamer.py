@@ -30,7 +30,7 @@ def test_construction_does_not_read_or_invoke_the_transport():
         setattr(type(transport), name, getter)
         getters.append(getter)
 
-    ContextStreamer(transport)
+    ContextStreamer(transport, MagicMock())
 
     assert transport.mock_calls == []
     for getter in getters:
@@ -39,7 +39,7 @@ def test_construction_does_not_read_or_invoke_the_transport():
 
 def test_operations_forward_original_payloads_formats_and_handlers():
     transport = MagicMock(spec=StreamerProtocol)
-    stream = ContextStreamer(transport)
+    stream = ContextStreamer(transport, MagicMock())
     message = MessageActivityInput(text="Answer").add_card(AdaptiveCard(body=[TextBlock(text="Card")]))
     typing = TypingActivityInput(text="Thinking")
     on_chunk = AsyncMock()
@@ -87,7 +87,7 @@ async def test_live_state_callbacks_and_clear_text_survive_close_and_reopen():
         channel_id="msteams",
     )
     transport = HttpStream(client, ref)
-    stream = ContextStreamer(transport)
+    stream = ContextStreamer(transport, MagicMock())
     chunks = asyncio.Queue()
     closes = asyncio.Queue()
 
@@ -161,7 +161,7 @@ async def test_async_close_preserves_completion_result_error_and_cancellation(ou
         return None if outcome == "empty" else result
 
     transport.close = AsyncMock(side_effect=close)
-    stream = ContextStreamer(transport)
+    stream = ContextStreamer(transport, MagicMock())
     task = asyncio.create_task(stream.close())
     try:
         await asyncio.wait_for(started.wait(), timeout=1)
@@ -183,3 +183,64 @@ async def test_async_close_preserves_completion_result_error_and_cancellation(ou
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_factory_returns_fresh_children_without_closing_or_replacing_the_default():
+    default = MagicMock(spec=StreamerProtocol)
+    children = [MagicMock(spec=StreamerProtocol), MagicMock(spec=StreamerProtocol)]
+    create = MagicMock(side_effect=children)
+    stream = ContextStreamer(default, create)
+    registered = MagicMock()
+    stream._on_stream_created(registered)
+
+    first = stream.create()
+    await default.close()
+    second = stream.create(placement="match_level")
+    await first.close()
+
+    assert first is children[0]
+    assert second is children[1]
+    assert not hasattr(first, "create")
+    assert create.call_args_list == [call("thread"), call("match_level")]
+    assert registered.call_args_list == [call(first), call(second)]
+    children[0].close.assert_awaited_once()
+    children[1].close.assert_not_awaited()
+    default.close.assert_awaited_once()
+    await stream.close()
+    assert default.close.await_count == 2
+    children[1].close.assert_not_awaited()
+
+
+@pytest.mark.parametrize("placement", ["unknown", "", None, 0, []])
+def test_invalid_placement_rejects_before_construction_or_notification(placement):
+    default = MagicMock(spec=StreamerProtocol)
+    create = MagicMock()
+    registered = MagicMock()
+    stream = ContextStreamer(default, create)
+    stream._on_stream_created(registered)
+
+    with pytest.raises(ValueError, match="Unsupported stream placement"):
+        stream.create(placement=placement)
+
+    create.assert_not_called()
+    registered.assert_not_called()
+    assert default.mock_calls == []
+
+
+def test_creation_hook_cannot_be_replaced_or_registered_twice():
+    default = MagicMock(spec=StreamerProtocol)
+    child = MagicMock(spec=StreamerProtocol)
+    create = MagicMock(return_value=child)
+    original = MagicMock()
+    replacement = MagicMock()
+    stream = ContextStreamer(default, create)
+    stream._on_stream_created(original)
+
+    for handler in (original, replacement):
+        with pytest.raises(RuntimeError, match="already registered"):
+            stream._on_stream_created(handler)
+    assert stream.create(placement="thread") is child
+
+    original.assert_called_once_with(child)
+    replacement.assert_not_called()

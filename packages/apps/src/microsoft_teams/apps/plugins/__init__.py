@@ -3,6 +3,7 @@ Copyright (c) Microsoft Corporation. All rights reserved.
 Licensed under the MIT License.
 """
 
+from .context_streamer import ContextStreamerProtocol, StreamPlacement
 from .metadata import DependencyMetadata, EventMetadata, Plugin, PluginOptions, get_metadata
 from .plugin_activity_event import PluginActivityEvent
 from .plugin_activity_response_event import PluginActivityResponseEvent
@@ -18,6 +19,8 @@ from .streamer import (
 )
 
 __all__ = [
+    "ContextStreamerProtocol",
+    "StreamPlacement",
     "PluginBase",
     "TerminalStreamError",
     "StreamTimedOutError",

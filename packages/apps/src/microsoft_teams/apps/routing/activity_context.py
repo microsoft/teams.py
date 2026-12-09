@@ -81,6 +81,7 @@ from ..oauth_state import (
     replace_pending_oauth_sign_ins,
 )
 from ..plan import Plan, PlanReplyChain
+from ..plugins.context_streamer import ContextStreamerProtocol, StreamPlacement
 from ..plugins.streamer import StreamerProtocol
 from ..state import TurnStateContainer
 from ..utils import create_graph_client
@@ -250,7 +251,7 @@ class ActivityContext(Generic[T]):
         # order. Names rather than the registry itself: the registry imports this
         # module, so holding it here would be circular.
         self._oauth_connection_names: List[str] = list(oauth_connection_names or [])
-        self._stream: Optional[StreamerProtocol] = None
+        self._stream: Optional[ContextStreamer] = None
         self._plan: Optional[Plan] = None
         self._files: Optional[FilesAccessor] = None
         self._files_credential = files_credential
@@ -264,7 +265,7 @@ class ActivityContext(Generic[T]):
         self._app_graph: Optional["GraphServiceClient"] = None
 
     @property
-    def stream(self) -> StreamerProtocol:
+    def stream(self) -> ContextStreamerProtocol:
         """The stream for the current conversation.
 
         The first message of the stream goes to the reply chain (thread) where ``send`` would place a response.
@@ -273,19 +274,31 @@ class ActivityContext(Generic[T]):
         In a channel, when the service answers HTTP 404,
         the first message of the stream is created in the inbound conversation instead.
         Without `channel_data.reply_chain.id` the stream is not placed in a reply chain.
+        ``create()`` returns an independent caller-managed stream, defaulting to thread placement.
+        Created streams are not automatically closed when the handler returns.
+        The default stream's methods, getters, and callbacks do not include created streams.
         """
+        return self._get_streamer()
+
+    def _get_streamer(self) -> ContextStreamer:
         if self._stream is None:
-            placement = self._get_inbound_reply_chain_placement()
-            self._stream = ContextStreamer(
-                HttpStream(
+
+            def create_stream(placement: StreamPlacement) -> StreamerProtocol:
+                resolved = self._get_inbound_reply_chain_placement(use_origin_as_root=placement == "thread")
+                return HttpStream(
                     self.api,
                     self.conversation_ref,
-                    StreamOptions(StreamReplyChain(placement.chat_or_channel_id, placement.reply_chain_id))
-                    if placement is not None
+                    StreamOptions(StreamReplyChain(resolved.chat_or_channel_id, resolved.reply_chain_id))
+                    if resolved is not None
                     else None,
                 )
-            )
+
+            self._stream = ContextStreamer(create_stream("match_level"), create_stream)
         return self._stream
+
+    def _on_stream_created(self, handler: Callable[[StreamerProtocol], None]) -> None:
+        """Subscribe the app to successful sends from each created stream."""
+        self._get_streamer()._on_stream_created(handler)  # pyright: ignore[reportPrivateUsage]
 
     @property
     def files(self) -> FilesAccessor:

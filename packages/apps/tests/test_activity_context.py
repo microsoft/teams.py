@@ -11,7 +11,7 @@ from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any, Generator, Optional
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 from httpx2 import AsyncClient, ConnectError, HTTPStatusError, MockTransport, Request, Response
@@ -45,8 +45,10 @@ from microsoft_teams.api.models.entity import ClientInfoEntity, QuotedReplyData,
 from microsoft_teams.apps import (
     ActivityEvent,
     App,
+    ContextStreamerProtocol,
     ReplyMode,
     StreamOptions,
+    StreamPlacement,
     StreamReplyChain,
     TurnState,
     TurnStateContainer,
@@ -673,6 +675,62 @@ def _context_with_reply_chain_methods(activity: Any, reply_mode: Optional[ReplyM
         return_value=SentActivity(id="targeted-reply-id", activity_params=MessageActivityInput(text="sent"))
     )
     return ctx
+
+
+class TestActivityContextStreamFactory:
+    @pytest.mark.parametrize("reply_mode", ["combined", "quote", "thread"])
+    @pytest.mark.parametrize(
+        "case,conversation_type,activity_id,channel_data,thread_root,match_root",
+        [
+            ("personal", "personal", "100", {"chat": {"id": CHAT_ID}, "replyChain": {"id": "100"}}, "100", None),
+            ("group", "groupChat", "100", {"chat": {"id": CHAT_ID}, "replyChain": {"id": "100"}}, "100", None),
+            ("existing", "personal", "105", {"chat": {"id": CHAT_ID}, "replyChain": {"id": "100"}}, "100", "100"),
+            ("group-thread", "groupChat", "105", {"chat": {"id": CHAT_ID}, "replyChain": {"id": "100"}}, "100", "100"),
+            ("channel", "channel", "100", {"channel": {"id": CHANNEL_ID}, "replyChain": {"id": "100"}}, "100", "100"),
+            ("missing", "personal", "100", {"chat": {"id": CHAT_ID}}, None, None),
+            ("blank-chat", "personal", "100", {"chat": {"id": " "}, "replyChain": {"id": "100"}}, None, None),
+            ("blank-root", "groupChat", "100", {"chat": {"id": CHAT_ID}, "replyChain": {"id": " "}}, None, None),
+            ("targeted", "groupChat", "100", {"chat": {"id": CHAT_ID}, "replyChain": {"id": "100"}}, None, None),
+            (
+                "acted-on",
+                "personal",
+                "f:callback",
+                {"chat": {"id": CHAT_ID}, "replyChain": {"id": "100"}, "source": {"name": "message"}},
+                "100",
+                None,
+            ),
+        ],
+    )
+    def test_factory_reuses_placement_rules_without_changing_the_default(
+        self, reply_mode, case, conversation_type, activity_id, channel_data, thread_root, match_root
+    ):
+        activity = _inbound_message(activity_id, channel_data, conversation_type=conversation_type)
+        if case == "targeted":
+            activity.recipient.is_targeted = True
+        if case == "acted-on":
+            activity.reply_to_id = "100"
+        ctx = _context_with_reply_chain_methods(activity, reply_mode=reply_mode)
+        transports = [MagicMock() for _ in range(4)]
+        placements: list[StreamPlacement] = ["thread", "match_level"]
+
+        with patch("microsoft_teams.apps.routing.activity_context.HttpStream", side_effect=transports) as transport:
+            stream: ContextStreamerProtocol = ctx.stream
+            children = [stream.create(placement=placement) for placement in placements]
+            children.append(stream.create())
+            assert ctx.stream is stream
+            assert children == transports[1:]
+            assert all(child is not stream for child in children)
+
+        scope_id = CHANNEL_ID if conversation_type == "channel" else CHAT_ID
+        expected = [
+            call(
+                ctx.api,
+                ctx.conversation_ref,
+                StreamOptions(StreamReplyChain(scope_id, root)) if root is not None else None,
+            )
+            for root in (match_root, thread_root, match_root, thread_root)
+        ]
+        assert transport.call_args_list == expected
 
 
 class TestActivityContextReplyChainPlacement:
