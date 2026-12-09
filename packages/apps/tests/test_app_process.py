@@ -32,7 +32,7 @@ from microsoft_teams.api import (
 )
 from microsoft_teams.api.auth.cloud_environment import PUBLIC, US_GOV
 from microsoft_teams.api.models.entity import QuotedReplyEntity
-from microsoft_teams.apps import ActivityContext, ActivityEvent, ActivitySentEvent, App, HttpStream, Plan
+from microsoft_teams.apps import ActivityContext, ActivityEvent, ActivitySentEvent, App, Plan
 from microsoft_teams.apps.app_events import EventManager
 from microsoft_teams.apps.app_process import ActivityProcessor
 from microsoft_teams.apps.events import CoreActivity
@@ -1170,7 +1170,6 @@ class TestActivityProcessor:
         activity_processor.token_provider.get_app_token.return_value = None
 
         async def handler(ctx):
-            assert isinstance(ctx.stream, HttpStream)
             ctx.stream.on_close(on_close)
             ctx.stream.emit("Rejected answer")
             if handled:
@@ -1244,7 +1243,6 @@ class TestActivityProcessor:
 
         async def handler(ctx):
             assert isinstance(ctx, ActivityContext)
-            assert isinstance(ctx.stream, HttpStream)
             ctx.stream.on_close(on_close)
             plan = ctx.plan()
             ctx.stream.emit("Final answer")

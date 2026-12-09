@@ -51,6 +51,7 @@ from microsoft_teams.apps import (
     TurnState,
     TurnStateContainer,
 )
+from microsoft_teams.apps.context_streamer import ContextStreamer
 from microsoft_teams.apps.events import CoreActivity
 from microsoft_teams.apps.oauth_state import get_pending_oauth_sign_ins
 from microsoft_teams.apps.routing.activity_context import ActivityContext, SignInOptions
@@ -781,7 +782,11 @@ class TestActivityContextReplyChainPlacement:
         )
 
         with patch("microsoft_teams.apps.routing.activity_context.HttpStream") as http_stream:
-            assert ctx.stream is http_stream.return_value
+            stream = ctx.stream
+            assert isinstance(stream, ContextStreamer)
+            assert ctx.stream is stream
+            stream.emit("Answer")
+            http_stream.return_value.emit.assert_called_once_with("Answer")
 
         http_stream.assert_called_once_with(
             ctx.api, ctx.conversation_ref, StreamOptions(StreamReplyChain(CHAT_ID, "root-1"))
@@ -799,7 +804,7 @@ class TestActivityContextReplyChainPlacement:
         )
 
         with patch("microsoft_teams.apps.routing.activity_context.HttpStream") as http_stream:
-            assert ctx.stream is http_stream.return_value
+            assert isinstance(ctx.stream, ContextStreamer)
 
         http_stream.assert_called_once_with(
             ctx.api, ctx.conversation_ref, StreamOptions(StreamReplyChain(CHANNEL_ID, "root-1"))
@@ -822,7 +827,7 @@ class TestActivityContextReplyChainPlacement:
         )
 
         with patch("microsoft_teams.apps.routing.activity_context.HttpStream") as http_stream:
-            assert ctx.stream is http_stream.return_value
+            assert isinstance(ctx.stream, ContextStreamer)
 
         http_stream.assert_called_once_with(
             ctx.api, ctx.conversation_ref, StreamOptions(StreamReplyChain(CHAT_ID, "root-1"))
@@ -844,7 +849,7 @@ class TestActivityContextReplyChainPlacement:
         )
 
         with patch("microsoft_teams.apps.routing.activity_context.HttpStream") as http_stream:
-            assert ctx.stream is http_stream.return_value
+            assert isinstance(ctx.stream, ContextStreamer)
 
         http_stream.assert_called_once_with(ctx.api, ctx.conversation_ref, None)
 
@@ -2290,7 +2295,7 @@ class TestActivityContextReplyChainPlacementFromNullAndEmptyFields:
         ctx = _context_with_reply_chain_methods(self._activity(fields, source, reply_chain))
 
         with patch("microsoft_teams.apps.routing.activity_context.HttpStream") as http_stream:
-            assert ctx.stream is http_stream.return_value
+            assert isinstance(ctx.stream, ContextStreamer)
 
         http_stream.assert_called_once_with(
             ctx.api,
@@ -2360,7 +2365,7 @@ class TestActivityContextReplyChainPlacementWithBlankIds:
         ctx = _context_with_reply_chain_methods(self._activity(conversation_type, scope_id, reply_chain_id))
 
         with patch("microsoft_teams.apps.routing.activity_context.HttpStream") as http_stream:
-            assert ctx.stream is http_stream.return_value
+            assert isinstance(ctx.stream, ContextStreamer)
 
         http_stream.assert_called_once_with(ctx.api, ctx.conversation_ref, None)
 

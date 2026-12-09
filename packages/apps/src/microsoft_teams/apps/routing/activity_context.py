@@ -63,6 +63,7 @@ from microsoft_teams.common.http.client_token import Token
 from typing_extensions import deprecated
 
 from ..activity_send import send_or_update_activity
+from ..context_streamer import ContextStreamer
 from ..diagnostics._constants import (
     APP_OAUTH_ALL_CONNECTIONS,
     APP_OAUTH_OPERATIONS,
@@ -275,12 +276,14 @@ class ActivityContext(Generic[T]):
         """
         if self._stream is None:
             placement = self._get_inbound_reply_chain_placement()
-            self._stream = HttpStream(
-                self.api,
-                self.conversation_ref,
-                StreamOptions(StreamReplyChain(placement.chat_or_channel_id, placement.reply_chain_id))
-                if placement is not None
-                else None,
+            self._stream = ContextStreamer(
+                HttpStream(
+                    self.api,
+                    self.conversation_ref,
+                    StreamOptions(StreamReplyChain(placement.chat_or_channel_id, placement.reply_chain_id))
+                    if placement is not None
+                    else None,
+                )
             )
         return self._stream
 
