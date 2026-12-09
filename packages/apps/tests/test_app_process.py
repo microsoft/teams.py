@@ -972,7 +972,7 @@ class TestActivityProcessor:
     @pytest.fixture
     def stream_turn(self, activity_processor):
         @asynccontextmanager
-        async def run(handler, on_request=None):
+        async def run(handler, on_request=None, *, conversation_type="personal"):
             requests = []
 
             async def handle(request):
@@ -1001,7 +1001,7 @@ class TestActivityProcessor:
             token = MagicMock(spec=TokenProtocol)
             token.service_url = "https://service.url"
             body = _message_activity("100").model_dump(by_alias=True, exclude_none=True)
-            body["conversation"]["conversationType"] = "personal"
+            body["conversation"]["conversationType"] = conversation_type
             body["channelData"] = {"chat": {"id": "chat-id"}, "replyChain": {"id": "100"}}
             event = ActivityEvent(body=CoreActivity.model_validate(body), token=token)
             plugin = MagicMock(spec=PluginBase)
@@ -1067,6 +1067,102 @@ class TestActivityProcessor:
         standalone = [(route, payload) for _, route, payload in requests if payload["text"] == "Standalone plan"]
         assert standalone[0][0] == "/v3/conversations/conv-789/activities"
         assert all(item.conversation_ref.activity_id == "100" for item in notifications)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("conversation_type", ["personal", "groupChat"])
+    @pytest.mark.parametrize("reply_mode", ["combined", "quote", "thread"])
+    @pytest.mark.parametrize("start", ["emit", "update"])
+    async def test_default_threads_while_explicit_opt_out_and_standalone_plan_keep_the_inbound_level(
+        self, stream_turn, conversation_type, reply_mode, start
+    ):
+        started = asyncio.Event()
+
+        async def first_chunk(activity):
+            started.set()
+
+        async def handler(ctx):
+            ctx.stream.on_chunk(first_chunk)
+            if start == "update":
+                ctx.stream.update("Thinking")
+            else:
+                ctx.stream.emit("Default answer")
+            await started.wait()
+            await ctx.plan().complete("Standalone plan")
+            ctx.stream.emit(ctx.plan().completion().with_text("Default answer" if start == "update" else ""))
+            matching = ctx.stream.create(placement="match_level")
+            matching.emit("Opt out")
+            await matching.close()
+
+        async with stream_turn(handler, conversation_type=conversation_type) as (
+            processor,
+            event,
+            requests,
+            sent,
+            errors,
+            plugin,
+        ):
+            processor.reply_mode = reply_mode
+            assert (await asyncio.wait_for(processor.process_activity([plugin], event), timeout=2)).status == 200
+            for _ in range(len(requests)):
+                await asyncio.wait_for(sent.get(), timeout=1)
+
+        assert errors == []
+        assert sent.empty()
+        defaults = [(route, payload) for _, route, payload in requests if payload["text"] == "Default answer"]
+        assert len(defaults) >= 2
+        assert all(route == "/v3/conversations/chat-id/replyChains/100" for route, _ in defaults)
+        final = next(payload for _, payload in defaults if payload["type"] == "message")
+        assert final["id"]
+        assert {"type": "planInfo", "planType": "complete"} in final["entities"]
+        assert all(payload.get("id", final["id"]) == final["id"] for _, payload in defaults)
+        matching = [(route, payload) for _, route, payload in requests if payload["text"] == "Opt out"]
+        assert [payload["type"] for _, payload in matching] == ["typing", "message"]
+        assert all(route == "/v3/conversations/conv-789/activities" for route, _ in matching)
+        assert matching[-1][1]["id"] != final["id"]
+        standalone = [(route, payload) for _, route, payload in requests if payload["text"] == "Standalone plan"]
+        assert len(standalone) == 1
+        assert standalone[0][0] == "/v3/conversations/conv-789/activities"
+        assert plugin.on_activity_sent.await_count == len(requests)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("conversation_type", ["personal", "groupChat"])
+    async def test_rejected_numeric_root_default_thread_start_surfaces_once_without_fallback(
+        self, stream_turn, conversation_type
+    ):
+        rejected = []
+        message = "Reply chain not supported in this conversation"
+
+        async def reject(request, payload):
+            if request.url.path == "/v3/conversations/chat-id/replyChains/100" and not payload.get("id"):
+                response = httpx2.Response(403, json={"error": {"message": message}})
+                rejected.append(response)
+                return response
+
+        async def handler(ctx):
+            ctx.stream.emit("Rejected default")
+
+        async with stream_turn(handler, reject, conversation_type=conversation_type) as (
+            processor,
+            event,
+            requests,
+            sent,
+            errors,
+            plugin,
+        ):
+            with pytest.raises(TerminalStreamError) as caught:
+                await asyncio.wait_for(processor.process_activity([plugin], event), timeout=1)
+
+        assert errors == [caught.value]
+        assert str(caught.value) == message
+        assert isinstance(caught.value.__cause__, httpx2.HTTPStatusError)
+        assert caught.value.__cause__.response is rejected[0]
+        assert len(requests) == len(rejected) == 1
+        method, route, payload = requests[0]
+        assert (method, route) == ("POST", "/v3/conversations/chat-id/replyChains/100")
+        assert payload["type"] == "typing"
+        assert "id" not in payload
+        assert sent.empty()
+        plugin.on_activity_sent.assert_not_awaited()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("reject_child", [False, True])
@@ -1250,10 +1346,12 @@ class TestActivityProcessor:
         assert errors == []
         assert sent.empty()
         for activity_id in ("100", "200"):
-            child = [payload for _, route, payload in requests if route.endswith(f"/replyChains/{activity_id}")]
-            assert len(child) == 2
-            assert child[1]["id"]
-            assert all(payload["text"] == f"Child {activity_id}" for payload in child)
+            thread = [payload for _, route, payload in requests if route.endswith(f"/replyChains/{activity_id}")]
+            assert len(thread) == 4
+            child = [payload for payload in thread if payload["text"] == f"Child {activity_id}"]
+            default = [payload for payload in thread if payload["text"] == f"Default {activity_id}"]
+            assert len(child) == len(default) == 2
+            assert default[1]["id"] != child[1]["id"]
 
     @pytest.fixture
     async def plan_context(self, activity_processor):

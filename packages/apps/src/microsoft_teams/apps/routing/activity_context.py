@@ -268,13 +268,14 @@ class ActivityContext(Generic[T]):
     def stream(self) -> ContextStreamerProtocol:
         """The stream for the current conversation.
 
-        The first message of the stream goes to the reply chain (thread) where ``send`` would place a response.
-        In a chat the stream starts in the thread when the inbound activity is in a thread, and at top level otherwise.
+        The default stream uses thread placement independently of the app's reply mode.
+        In a chat it starts a thread under an eligible top-level message, or stays in the existing thread.
         In a channel the stream starts in the reply chain of the inbound message.
         In a channel, when the service answers HTTP 404,
         the first message of the stream is created in the inbound conversation instead.
         Without `channel_data.reply_chain.id` the stream is not placed in a reply chain.
         ``create()`` returns an independent caller-managed stream, defaulting to thread placement.
+        Use ``create(placement="match_level")`` to create a stream that matches the inbound level instead.
         Created streams are not automatically closed when the handler returns.
         The default stream's methods, getters, and callbacks do not include created streams.
         """
@@ -293,7 +294,7 @@ class ActivityContext(Generic[T]):
                     else None,
                 )
 
-            self._stream = ContextStreamer(create_stream("match_level"), create_stream)
+            self._stream = ContextStreamer(create_stream("thread"), create_stream)
         return self._stream
 
     def _on_stream_created(self, handler: Callable[[StreamerProtocol], None]) -> None:
