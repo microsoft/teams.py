@@ -113,7 +113,8 @@ class HttpStream(StreamerProtocol):
 
     def _reset_current_stream(self) -> None:
         """Reset per-message state for the current stream cycle."""
-        self._first_request_failure: Optional[Union[TerminalStreamError, PlanConflictStreamError]] = None
+        self._first_request_failure: Optional[Exception] = None
+        self._pending_start: Optional[TypingActivityInput] = None
         self._retired = False
         self._index = 1
         self._id: Optional[str] = None
@@ -127,6 +128,9 @@ class HttpStream(StreamerProtocol):
         self._reset_current_stream()
         self._result = None
         self._timed_out = False
+
+    def _has_terminal_start_failure(self) -> bool:
+        return isinstance(self._first_request_failure, (TerminalStreamError, PlanConflictStreamError))
 
     @property
     @deprecated("canceled is deprecated. Teams no longer supports stopping a stream.")
@@ -223,8 +227,11 @@ class HttpStream(StreamerProtocol):
 
         async def _poll():
             while self._queue or not self._id or self._lock.locked():
-                if self._first_request_failure is not None or self._retired:
+                if self._retired:
                     return
+                if not self._lock.locked() and self._pending is None:
+                    if self._first_request_failure is not None or (self._timed_out and self._id is None):
+                        return
                 await self._state_changed.wait()
                 self._state_changed.clear()
 
@@ -232,15 +239,24 @@ class HttpStream(StreamerProtocol):
             await asyncio.wait_for(_poll(), timeout=self._total_wait_timeout)
             return True
         except asyncio.TimeoutError:
+            logger.warning(
+                "Timeout while waiting for _id to be set, queue to be empty, and flush to complete, cannot close stream"
+            )
             return False
 
     async def close(self) -> Optional[SentActivity]:
         """
         Finalize the current streamed message.
 
-        A classified terminal or Plan-conflict rejection before a stream ID is assigned raises once.
-        Later closes do not resend or report that rejected cycle again.
-        The next emit or update starts a fresh cycle without the rejected content.
+        HTTP 400 or 403 rejections, or a 409 PlanConflict response, stop further start attempts.
+        Recognized streaming-timeout responses retain their existing recovery behavior.
+        For network errors or HTTP 404, 429, or 5xx, the next emit() or update() retries the buffered response.
+        If such a failure remains before a stream ID is assigned, close() makes one final start attempt.
+        That attempt uses the configured retry policy.
+        If that attempt fails, close() raises the latest error.
+        Reporting a failed start discards its buffered content.
+        Subsequent closes neither resend nor raise that failure.
+        The next emit() or update() starts a fresh response.
 
         Closing is idempotent until the next emit or update. Emitting or
         updating after close starts a new streamed message using the same
@@ -264,19 +280,20 @@ class HttpStream(StreamerProtocol):
 
         # Wait until _id is set, queue is empty, and no flush is in progress
         result = await self._wait_for_id_and_queue()
-        if self._retired:
+        if self._retired or not result:
             return None
+        if self._first_request_failure is not None and not self._has_terminal_start_failure():
+            await self._flush(retry_start=True)
+            result = await self._wait_for_id_and_queue()
+            if self._retired or not result:
+                return None
         if self._first_request_failure is not None:
             error = self._first_request_failure
             self._reset_current_stream()
             self._retired = True
             raise error
-        if not result:
-            logger.warning(
-                "Timeout while waiting for _id to be set, queue to be empty, and flush to complete, cannot close stream"
-            )
+        if self._timed_out and self._id is None:
             return None
-
         has_content = (
             self._text != ""
             or (self._final_activity and self._final_activity.attachments)
@@ -354,9 +371,11 @@ class HttpStream(StreamerProtocol):
         activity.channel_data = None
         return await self._send_with_retry(activity)
 
-    async def _flush(self) -> None:
+    async def _flush(self, retry_start: bool = False) -> None:
         """
         Flush the current activity queue.
+
+        retry_start allows a failed response start to be retried after its queued activities were drained.
         """
         # If there are no items in the queue, nothing to flush
         if self._lock.locked():
@@ -365,7 +384,7 @@ class HttpStream(StreamerProtocol):
         await self._lock.acquire()
 
         try:
-            if not self._queue or self._first_request_failure is not None:
+            if self._has_terminal_start_failure() or (not self._queue and not retry_start):
                 return
             if self._timeout is not None:
                 self._timeout.cancel()
@@ -392,12 +411,22 @@ class HttpStream(StreamerProtocol):
                     # And so informative updates cannot be sent.
                     informative_updates.append(activity)
 
-            if start_length == 0:
+            if start_length == 0 and not retry_start:
                 logger.debug("No activities to flush")
                 return
 
             if self._timed_out:
                 return
+
+            if (
+                retry_start
+                and self._id is None
+                and not informative_updates
+                and self._pending_start is not None
+                and self._pending_start.channel_data is not None
+                and self._pending_start.channel_data.stream_type == "informative"
+            ):
+                informative_updates.append(self._pending_start.model_copy(deep=True))
 
             # Streamed text chunks use last-emitted-message-wins for text_format (same as
             # attachments/entities/etc.), so they render like the final message.
@@ -418,11 +447,11 @@ class HttpStream(StreamerProtocol):
             if self._queue and not self._timeout:
                 self._timeout = asyncio.get_running_loop().call_later(0.5, lambda: asyncio.create_task(self._flush()))
 
-        except (TerminalStreamError, PlanConflictStreamError) as error:
+        except Exception as error:
             if self._id is not None:
                 raise
             self._first_request_failure = error
-            logger.exception("Stream startup rejected")
+            logger.exception("Stream startup failed")
         finally:
             # Reset flushing flag so future emits can trigger another flush
             self._pending = None
@@ -436,6 +465,8 @@ class HttpStream(StreamerProtocol):
         Args:
             activity: The activity to send.
         """
+        if self._id is None:
+            self._pending_start = to_send.model_copy(deep=True)
         if self._id:
             to_send = to_send.with_id(self._id)
         to_send = to_send.add_stream_update(self._index)
@@ -446,7 +477,11 @@ class HttpStream(StreamerProtocol):
                 RetryOptions(max_delay=4.0, jitter_type="none", max_attempts=8),
             )
         except StreamTimedOutError:
+            self._first_request_failure = None
+            self._pending_start = None
             return
+        self._first_request_failure = None
+        self._pending_start = None
         self._events.emit("chunk", res)
         self._index += 1
         if self._id is None:
@@ -503,6 +538,16 @@ class HttpStream(StreamerProtocol):
 
             return SentActivity.merge(to_send, res)
         except HTTPStatusError as e:
+            if e.response.status_code == 400:
+                try:
+                    message = e.response.json().get("error", {}).get("message")
+                except (ValueError, AttributeError):
+                    message = None
+                if not isinstance(message, str):
+                    message = str(e)
+                logger.warning("Teams returned a streaming error: %s", message)
+                raise TerminalStreamError(message) from e
+
             if e.response.status_code == 409:
                 try:
                     code = e.response.json().get("error", {}).get("code")

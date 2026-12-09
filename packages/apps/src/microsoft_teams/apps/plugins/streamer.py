@@ -120,9 +120,15 @@ class StreamerProtocol(Protocol):
         """
         Finalize the current streamed message.
 
-        A classified terminal or Plan-conflict rejection before a stream ID is assigned raises once.
-        Later closes do not resend or report that rejected cycle again.
-        The next emit or update starts a fresh cycle without the rejected content.
+        HTTP 400 or 403 rejections, or a 409 PlanConflict response, stop further start attempts.
+        Recognized streaming-timeout responses retain their existing recovery behavior.
+        For network errors or HTTP 404, 429, or 5xx, the next emit() or update() retries the buffered response.
+        If such a failure remains before a stream ID is assigned, close() makes one final start attempt.
+        That attempt uses the configured retry policy.
+        If that attempt fails, close() raises the latest error.
+        Reporting a failed start discards its buffered content.
+        Subsequent closes neither resend nor raise that failure.
+        The next emit() or update() starts a fresh response.
 
         Closing is idempotent until the next emit or update. Emitting or
         updating after close starts a new streamed message using the same

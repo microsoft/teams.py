@@ -1126,15 +1126,16 @@ class TestActivityProcessor:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("conversation_type", ["personal", "groupChat"])
+    @pytest.mark.parametrize("status", [400, 403, 404, 429, 500])
     async def test_rejected_numeric_root_default_thread_start_surfaces_once_without_fallback(
-        self, stream_turn, conversation_type
+        self, stream_turn, conversation_type, status
     ):
         rejected = []
         message = "Reply chain not supported in this conversation"
 
         async def reject(request, payload):
             if request.url.path == "/v3/conversations/chat-id/replyChains/100" and not payload.get("id"):
-                response = httpx2.Response(403, json={"error": {"message": message}})
+                response = httpx2.Response(status, json={"error": {"message": message}})
                 rejected.append(response)
                 return response
 
@@ -1149,20 +1150,59 @@ class TestActivityProcessor:
             errors,
             plugin,
         ):
-            with pytest.raises(TerminalStreamError) as caught:
-                await asyncio.wait_for(processor.process_activity([plugin], event), timeout=1)
+            with patch("microsoft_teams.apps.utils.retry.asyncio.sleep", new_callable=AsyncMock) as sleep:
+                with pytest.raises(TerminalStreamError if status in (400, 403) else httpx2.HTTPStatusError) as caught:
+                    await asyncio.wait_for(processor.process_activity([plugin], event), timeout=1)
 
         assert errors == [caught.value]
-        assert str(caught.value) == message
-        assert isinstance(caught.value.__cause__, httpx2.HTTPStatusError)
-        assert caught.value.__cause__.response is rejected[0]
-        assert len(requests) == len(rejected) == 1
+        original = caught.value.__cause__ if status in (400, 403) else caught.value
+        assert isinstance(original, httpx2.HTTPStatusError)
+        assert original.response is rejected[-1]
+        if status in (400, 403):
+            assert str(caught.value) == message
+        assert len(requests) == len(rejected) == (1 if status in (400, 403) else 16)
+        assert sleep.await_count == (0 if status in (400, 403) else 14)
         method, route, payload = requests[0]
         assert (method, route) == ("POST", "/v3/conversations/chat-id/replyChains/100")
         assert payload["type"] == "typing"
         assert "id" not in payload
+        assert all(
+            method == "POST"
+            and route == "/v3/conversations/chat-id/replyChains/100"
+            and payload["type"] == "typing"
+            and "id" not in payload
+            for method, route, payload in requests
+        )
         assert sent.empty()
         plugin.on_activity_sent.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_default_automatic_close_recovers_after_the_start_retry_budget(self, stream_turn):
+        attempts = 0
+
+        async def recover(request, payload):
+            nonlocal attempts
+            attempts += 1
+            if attempts <= 8:
+                return httpx2.Response(500, json={"error": {"message": "Unavailable"}})
+
+        async def handler(ctx):
+            ctx.stream.emit("Recovered answer")
+
+        async with stream_turn(handler, recover) as (processor, event, requests, sent, errors, plugin):
+            with patch("microsoft_teams.apps.utils.retry.asyncio.sleep", new_callable=AsyncMock) as sleep:
+                assert (await asyncio.wait_for(processor.process_activity([plugin], event), timeout=1)).status == 200
+            notifications = [await asyncio.wait_for(sent.get(), timeout=1) for _ in range(2)]
+
+        assert attempts == 10
+        assert sleep.await_count == 7
+        assert errors == []
+        assert all(route == "/v3/conversations/chat-id/replyChains/100" for _, route, _ in requests)
+        assert requests[-1][2]["type"] == "message"
+        assert requests[-1][2]["text"] == "Recovered answer"
+        assert notifications[-1].activity.id == requests[-1][2]["id"]
+        assert plugin.on_activity_sent.await_count == 2
+        assert sent.empty()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("reject_child", [False, True])
@@ -1225,7 +1265,7 @@ class TestActivityProcessor:
 
         async def reject(request, payload):
             if payload["type"] == "message" and payload["text"] == "Rejected final":
-                return httpx2.Response(400, json={"error": {"message": "Rejected final"}})
+                return httpx2.Response(404, json={"error": {"message": "Rejected final"}})
 
         async def handler(ctx):
             stream = ctx.stream.create() if kind == "created" else ctx.stream
