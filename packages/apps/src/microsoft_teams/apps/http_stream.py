@@ -390,8 +390,21 @@ class HttpStream(StreamerProtocol):
         cycle: int,
     ) -> SentActivity:
         """Send through retry, excluding terminal stream errors and Plan conflicts."""
+        failure: Optional[Exception] = None
+
+        async def attempt() -> SentActivity:
+            nonlocal failure
+            # Once the request's cycle is retired or finished, later attempts send nothing and raise the last failure.
+            if failure is not None and cycle != self._cycle_id:
+                raise failure
+            try:
+                return await self._send(activity, cycle=cycle)
+            except Exception as error:
+                failure = error
+                raise
+
         return await retry(
-            lambda: self._send(activity, cycle=cycle),
+            attempt,
             options=options or RetryOptions(),
             non_retryable=(TerminalStreamError, PlanConflictStreamError),
         )

@@ -668,6 +668,41 @@ class TestHttpStream:
             release_error.set()
 
     @pytest.mark.asyncio
+    async def test_start_attempt_in_flight_at_the_close_deadline_is_not_retried_after_it_fails(
+        self, http_stream, mock_api_client, cleanup_stream_tasks
+    ):
+        outage = OSError("Unavailable")
+        failed = asyncio.Event()
+        started = asyncio.Event()
+        release = asyncio.Event()
+        pause = asyncio.sleep
+        http_stream._total_wait_timeout = 0.05
+
+        async def send(conversation_id, activity):
+            if create.await_count == 8:
+                failed.set()
+            if create.await_count == 9:
+                started.set()
+                await release.wait()
+            raise outage
+
+        create = AsyncMock(side_effect=send)
+        mock_api_client.conversations.create_activity = create
+        with patch("microsoft_teams.apps.utils.retry.asyncio.sleep", new_callable=AsyncMock):
+            http_stream.emit("Answer")
+            await asyncio.wait_for(failed.wait(), timeout=1)
+            closing = asyncio.create_task(http_stream.close())
+            await asyncio.wait_for(started.wait(), timeout=1)
+            with pytest.raises(OSError) as caught:
+                await asyncio.wait_for(closing, timeout=1)
+            assert caught.value is outage
+            assert create.await_count == 9
+
+            release.set()
+            await pause(0.05)
+        assert create.await_count == 9, "A retired cycle's failed attempt must not start more requests"
+
+    @pytest.mark.asyncio
     async def test_close_uses_one_deadline_across_both_start_attempts(
         self, http_stream, mock_api_client, cleanup_stream_tasks
     ):
