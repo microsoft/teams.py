@@ -74,6 +74,18 @@ def test_canceled_remains_a_deprecated_read_only_property(stream_type):
 
 class TestHttpStream:
     @pytest.fixture
+    async def cleanup_stream_tasks(self):
+        before = asyncio.all_tasks()
+        yield
+        created = asyncio.all_tasks() - before
+        current = asyncio.current_task()
+        if current is not None:
+            created.discard(current)
+        for task in created:
+            task.cancel()
+        await asyncio.gather(*created, return_exceptions=True)
+
+    @pytest.fixture
     def mock_logger(self):
         return MagicMock()
 
@@ -294,8 +306,6 @@ class TestHttpStream:
     async def test_rejected_start_wakes_two_waiting_closes_after_retirement(self, http_stream):
         started = asyncio.Event()
         release = asyncio.Event()
-        reported = asyncio.Event()
-        waiting = asyncio.Queue()
         error = TerminalStreamError("Rejected startup")
 
         async def send(conversation_id, activity):
@@ -308,43 +318,21 @@ class TestHttpStream:
         on_close = MagicMock()
         http_stream.on_close(on_close)
         http_stream.emit("Rejected answer")
-        pending = http_stream._pending
         await asyncio.wait_for(started.wait(), timeout=1)
         http_stream.emit("Queued while sending")
-        wait = http_stream._state_changed.wait
-        wait_count = 0
+        closes = [asyncio.create_task(http_stream.close()), asyncio.create_task(http_stream.close())]
+        try:
+            await asyncio.sleep(0)
+            release.set()
+            results = await asyncio.wait_for(asyncio.gather(*closes, return_exceptions=True), timeout=1)
+        finally:
+            release.set()
+            for task in closes:
+                task.cancel()
+            await asyncio.gather(*closes, return_exceptions=True)
 
-        async def observe_wait():
-            nonlocal wait_count
-            wait_count += 1
-            ordinal = wait_count
-            waiting.put_nowait(ordinal)
-            await wait()
-            if ordinal == 2:
-                await reported.wait()
-
-        async def first_close():
-            try:
-                return await http_stream.close()
-            finally:
-                reported.set()
-
-        with patch.object(http_stream._state_changed, "wait", side_effect=observe_wait):
-            closes = [asyncio.create_task(first_close()), asyncio.create_task(http_stream.close())]
-            try:
-                assert await asyncio.wait_for(waiting.get(), timeout=1) == 1
-                assert await asyncio.wait_for(waiting.get(), timeout=1) == 2
-                release.set()
-                await pending
-                results = await asyncio.wait_for(asyncio.gather(*closes, return_exceptions=True), timeout=1)
-            finally:
-                release.set()
-                for task in closes:
-                    task.cancel()
-                await asyncio.gather(*closes, return_exceptions=True)
-
-        assert results[0] is error
-        assert results[1] is None
+        assert sum(result is error for result in results) == 1
+        assert sum(result is None for result in results) == 1
         assert await http_stream.close() is None
         create.assert_awaited_once()
         on_close.assert_not_called()
@@ -414,6 +402,392 @@ class TestHttpStream:
             assert create.await_count == 16
 
     @pytest.mark.asyncio
+    async def test_overlapping_closes_use_one_start_recovery_attempt_per_cycle(
+        self, http_stream, mock_api_client, cleanup_stream_tasks
+    ):
+        create = AsyncMock()
+        mock_api_client.conversations.create_activity = create
+        with patch("microsoft_teams.apps.utils.retry.asyncio.sleep", new_callable=AsyncMock):
+            for cycle in range(2):
+                failed = asyncio.Event()
+                initial = OSError(f"Initial outage {cycle}")
+                latest = OSError(f"Recovery failed {cycle}")
+                before = create.await_count
+
+                async def send(conversation_id, activity, initial=initial, latest=latest, before=before, failed=failed):
+                    if create.await_count - before == 8:
+                        failed.set()
+                    raise initial if create.await_count - before <= 8 else latest
+
+                create.side_effect = send
+                http_stream.emit(f"Response {cycle}")
+                await asyncio.wait_for(failed.wait(), timeout=1)
+                results = await asyncio.wait_for(
+                    asyncio.gather(http_stream.close(), http_stream.close(), return_exceptions=True), timeout=1
+                )
+                assert create.await_count == before + 16, "Overlapping closes must share one final recovery budget"
+                assert sum(result is latest for result in results) == 1
+                assert sum(result is None for result in results) == 1
+                assert await http_stream.close() is None
+
+    @pytest.mark.asyncio
+    async def test_cancelled_close_does_not_grant_another_start_recovery_budget(
+        self, http_stream, mock_api_client, cleanup_stream_tasks
+    ):
+        initial_done = asyncio.Event()
+        started = asyncio.Event()
+        release = asyncio.Event()
+        cancelled = asyncio.Event()
+        initial = OSError("Startup unavailable")
+        latest = OSError("Recovery unavailable")
+        pause = asyncio.sleep
+
+        async def delay(seconds):
+            await pause(0)
+
+        async def send(conversation_id, activity):
+            if create.await_count <= 8:
+                if create.await_count == 8:
+                    initial_done.set()
+                raise initial
+            if create.await_count == 9:
+                started.set()
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    cancelled.set()
+                    raise
+            raise latest
+
+        create = AsyncMock(side_effect=send)
+        mock_api_client.conversations.create_activity = create
+        with patch("microsoft_teams.apps.utils.retry.asyncio.sleep", new=delay):
+            http_stream.emit("Answer")
+            await asyncio.wait_for(initial_done.wait(), timeout=1)
+            first = asyncio.create_task(http_stream.close())
+            await asyncio.wait_for(started.wait(), timeout=1)
+            second = asyncio.create_task(http_stream.close())
+            await pause(0)
+            try:
+                first.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await first
+                assert not cancelled.is_set(), "A cancelled closer must not cancel in-flight HTTP work"
+                release.set()
+                with pytest.raises(OSError) as caught:
+                    await asyncio.wait_for(second, timeout=1)
+                assert caught.value is latest
+                assert create.await_count == 16, "Cancelled close must not grant another recovery budget"
+                assert await http_stream.close() is None
+            finally:
+                release.set()
+
+    @pytest.mark.asyncio
+    async def test_close_deadline_without_a_recorded_failure_keeps_the_response(
+        self, http_stream, mock_api_client, cleanup_stream_tasks
+    ):
+        started = asyncio.Event()
+        release = asyncio.Event()
+        requests = []
+        http_stream._total_wait_timeout = 0.02
+
+        async def send(conversation_id, activity):
+            requests.append(activity.model_dump())
+            if len(requests) == 1:
+                started.set()
+                await release.wait()
+            return SentActivity(id=activity.id or "stream-id", activity_params=activity)
+
+        mock_api_client.conversations.create_activity = AsyncMock(side_effect=send)
+        http_stream.emit("Old")
+        try:
+            await asyncio.wait_for(started.wait(), timeout=1)
+            assert await asyncio.wait_for(http_stream.close(), timeout=0.5) is None
+            assert not release.is_set(), "Close must return at its deadline while the start is still pending"
+            release.set()
+            await asyncio.sleep(0.05)
+            assert len(requests) == 1
+            assert not any(item["type"] == "message" for item in requests), "Expired close must not finalize"
+            assert not http_stream.closed
+            http_stream.emit(" New")
+            result = await asyncio.wait_for(http_stream.close(), timeout=0.5)
+            assert result is not None
+            assert result.activity_params.text == "Old New", "Deadline must preserve the buffered response"
+        finally:
+            release.set()
+
+    @pytest.mark.asyncio
+    async def test_close_stops_before_a_late_start_failure_can_trigger_recovery(
+        self, http_stream, mock_api_client, cleanup_stream_tasks
+    ):
+        started = asyncio.Event()
+        release = asyncio.Event()
+        exhausted = asyncio.Event()
+        pause = asyncio.sleep
+        initial = OSError("Startup failed after deadline")
+        http_stream._total_wait_timeout = 0.02
+
+        async def send(conversation_id, activity):
+            if create.await_count == 1:
+                started.set()
+                await release.wait()
+            if create.await_count == 8:
+                exhausted.set()
+            raise initial
+
+        create = AsyncMock(side_effect=send)
+        mock_api_client.conversations.create_activity = create
+        with patch("microsoft_teams.apps.utils.retry.asyncio.sleep", new_callable=AsyncMock):
+            http_stream.emit("Answer")
+            try:
+                await asyncio.wait_for(started.wait(), timeout=1)
+                assert await asyncio.wait_for(http_stream.close(), timeout=0.5) is None
+                release.set()
+                await asyncio.wait_for(exhausted.wait(), timeout=1)
+                await pause(0.05)
+                assert create.await_count == 8, "Expired closers must not start another recovery budget"
+                create.side_effect = lambda conversation_id, activity: SentActivity(
+                    id="recovered", activity_params=activity
+                )
+                http_stream.emit(" Next")
+                result = await asyncio.wait_for(http_stream.close(), timeout=0.5)
+                assert result is not None and result.activity_params.text == "Answer Next"
+            finally:
+                release.set()
+
+    @pytest.mark.asyncio
+    async def test_close_stale_response_does_not_change_a_reset_cycle(
+        self, http_stream, mock_api_client, cleanup_stream_tasks
+    ):
+        initial = asyncio.Event()
+        final_started = asyncio.Event()
+        release_final = asyncio.Event()
+        old_chunk_started = asyncio.Event()
+        release_chunk = asyncio.Event()
+        release_new = asyncio.Event()
+        old_tasks = []
+
+        async def send(conversation_id, activity):
+            if create.await_count == 1:
+                initial.set()
+                return SentActivity(id="old-id", activity_params=activity)
+            if isinstance(activity, MessageActivityInput) and activity.id == "old-id":
+                final_started.set()
+                await release_final.wait()
+            elif activity.id == "old-id":
+                task = asyncio.current_task()
+                assert task is not None
+                if not old_tasks:
+                    old_tasks.append(task)
+                old_chunk_started.set()
+                await release_chunk.wait()
+            else:
+                await release_new.wait()
+            return SentActivity(id=activity.id or "new-id", activity_params=activity)
+
+        create = AsyncMock(side_effect=send)
+        mock_api_client.conversations.create_activity = create
+        http_stream._total_wait_timeout = 0.8
+        http_stream.emit("Old")
+        try:
+            await asyncio.wait_for(initial.wait(), timeout=1)
+            closing = asyncio.create_task(http_stream.close())
+            await asyncio.wait_for(final_started.wait(), timeout=1)
+            http_stream.emit(" tail")
+            await asyncio.wait_for(old_chunk_started.wait(), timeout=1)
+            release_final.set()
+            old_result = await asyncio.wait_for(closing, timeout=1)
+            assert old_result is not None and old_result.id == "old-id"
+            http_stream.emit("New")
+            release_chunk.set()
+            await asyncio.wait_for(old_tasks[0], timeout=1)
+            assert http_stream.sequence == 1, "A stale chunk must not advance the new cycle's sequence"
+            release_new.set()
+            result = await asyncio.wait_for(http_stream.close(), timeout=1)
+            assert result is not None and result.id == "new-id" and result.activity_params.text == "New"
+        finally:
+            release_final.set()
+            release_chunk.set()
+            release_new.set()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", [403, 409])
+    async def test_stale_plan_final_error_does_not_reset_a_newer_cycle(
+        self, http_stream, mock_api_client, cleanup_stream_tasks, status
+    ):
+        initial = asyncio.Event()
+        second_final = asyncio.Event()
+        release_error = asyncio.Event()
+        new_started = asyncio.Event()
+        details = {"code": "PlanConflict"} if status == 409 else {"message": "exceeded streaming time"}
+        error = HTTPStatusError(
+            "Rejected",
+            request=Request("POST", "https://sample.invalid"),
+            response=Response(status, json={"error": details}),
+        )
+        finals = 0
+
+        async def send(conversation_id, activity):
+            nonlocal finals
+            if create.await_count == 1:
+                initial.set()
+                return SentActivity(id="old-id", activity_params=activity)
+            if isinstance(activity, MessageActivityInput) and activity.id == "old-id":
+                finals += 1
+                if finals == 1:
+                    await second_final.wait()
+                else:
+                    second_final.set()
+                    await release_error.wait()
+                    raise error
+            elif activity.id is None:
+                new_started.set()
+            return SentActivity(id=activity.id or "new-id", activity_params=activity)
+
+        create = AsyncMock(side_effect=send)
+        mock_api_client.conversations.create_activity = create
+        mock_api_client.conversations.update_activity = AsyncMock(
+            side_effect=AssertionError("A stale final must not invoke timeout recovery for the new cycle")
+        )
+        http_stream.emit(MessageActivityInput(text="Old", entities=[PlanInfoEntity(plan_type="complete")]))
+        try:
+            await asyncio.wait_for(initial.wait(), timeout=1)
+            first = asyncio.create_task(http_stream.close())
+            second = asyncio.create_task(http_stream.close())
+            old_result = await asyncio.wait_for(first, timeout=1)
+            assert old_result is not None and old_result.id == "old-id"
+            http_stream.emit("New")
+            await asyncio.wait_for(new_started.wait(), timeout=1)
+            release_error.set()
+            expected = PlanConflictStreamError if status == 409 else StreamTimedOutError
+            with pytest.raises(expected) as caught:
+                await asyncio.wait_for(second, timeout=1)
+            assert caught.value.__cause__ is error
+            assert not http_stream.timed_out
+            result = await asyncio.wait_for(http_stream.close(), timeout=1)
+            assert result is not None and result.id == "new-id" and result.activity_params.text == "New"
+            mock_api_client.conversations.update_activity.assert_not_called()
+        finally:
+            second_final.set()
+            release_error.set()
+
+    @pytest.mark.asyncio
+    async def test_close_uses_one_deadline_across_both_start_attempts(
+        self, http_stream, mock_api_client, cleanup_stream_tasks
+    ):
+        initial = OSError("Slow startup failed")
+        started = asyncio.Event()
+        release = asyncio.Event()
+        pause = asyncio.sleep
+        http_stream._total_wait_timeout = 0.4
+
+        async def delay(seconds):
+            await pause(0)
+
+        async def send(conversation_id, activity):
+            if create.await_count == 1:
+                await pause(0.3)
+            if create.await_count <= 8:
+                raise initial
+            if create.await_count == 9:
+                started.set()
+                await release.wait()
+                return SentActivity(id="late", activity_params=activity)
+            return SentActivity(id=activity.id or "new-id", activity_params=activity)
+
+        create = AsyncMock(side_effect=send)
+        mock_api_client.conversations.create_activity = create
+        with patch("microsoft_teams.apps.utils.retry.asyncio.sleep", new=delay):
+            http_stream.emit("Answer")
+            try:
+                # A close deadline restarted for the recovery attempt would need about 0.7 s.
+                with pytest.raises(OSError) as caught:
+                    await asyncio.wait_for(http_stream.close(), timeout=0.6)
+                assert caught.value is initial
+                assert started.is_set() and create.await_count == 9
+                http_stream.emit("New")
+                current = await asyncio.wait_for(http_stream.close(), timeout=1)
+                assert current is not None and current.activity_params.text == "New"
+                release.set()
+                await pause(0.05)
+                assert await http_stream.close() is current, "A stale start must not replace the new result"
+                assert not any(
+                    isinstance(call.args[1], MessageActivityInput) and call.args[1].id == "late"
+                    for call in create.await_args_list
+                )
+            finally:
+                release.set()
+
+    @pytest.mark.asyncio
+    async def test_cleared_failed_start_content_reports_the_recorded_failure_without_another_request(
+        self, http_stream, mock_api_client, cleanup_stream_tasks
+    ):
+        failed = asyncio.Event()
+        initial = OSError("Startup failed")
+
+        async def send(conversation_id, activity):
+            if create.await_count == 8:
+                failed.set()
+            raise initial
+
+        create = AsyncMock(side_effect=send)
+        mock_api_client.conversations.create_activity = create
+        with patch("microsoft_teams.apps.utils.retry.asyncio.sleep", new_callable=AsyncMock):
+            http_stream.emit("Discarded response")
+            await asyncio.wait_for(failed.wait(), timeout=1)
+            http_stream.clear_text()
+            with pytest.raises(OSError) as caught:
+                await asyncio.wait_for(http_stream.close(), timeout=1)
+        assert caught.value is initial
+        assert create.await_count == 8
+        mock_api_client.conversations.update_activity.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_close_replays_the_latest_pending_update(self, http_stream, mock_api_client, cleanup_stream_tasks):
+        requests = []
+        failed = asyncio.Event()
+
+        async def send(conversation_id, activity):
+            requests.append(activity.model_dump(by_alias=True, exclude_none=True))
+            if len(requests) <= 8:
+                if len(requests) == 8:
+                    failed.set()
+                raise OSError("Startup failed")
+            return SentActivity(id="answer-id", activity_params=activity)
+
+        mock_api_client.conversations.create_activity = AsyncMock(side_effect=send)
+        with patch("microsoft_teams.apps.utils.retry.asyncio.sleep", new_callable=AsyncMock):
+            http_stream.update("Earlier status", "markdown")
+            http_stream.update("Latest status", "extendedmarkdown")
+            http_stream.emit("Answer")
+            await asyncio.wait_for(failed.wait(), timeout=1)
+            result = await asyncio.wait_for(http_stream.close(), timeout=1)
+        assert requests[8]["text"] == "Latest status", "Recovery must replay the latest drained status"
+        assert requests[8]["textFormat"] == "extendedmarkdown"
+        assert requests[9]["text"] == "Answer"
+        assert result is not None and result.activity_params.text == "Answer"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "body",
+        [{"error": None}, {"error": {"message": 123}}],
+    )
+    async def test_close_classifies_malformed_403_bodies_without_retry(
+        self, http_stream, mock_api_client, cleanup_stream_tasks, body
+    ):
+        response = Response(403, content=json.dumps(body).encode())
+        error = HTTPStatusError("Forbidden", request=Request("POST", "https://sample.invalid"), response=response)
+        create = AsyncMock(side_effect=error)
+        mock_api_client.conversations.create_activity = create
+        with patch("microsoft_teams.apps.utils.retry.asyncio.sleep", new_callable=AsyncMock):
+            http_stream.emit("Answer")
+            with pytest.raises(TerminalStreamError) as caught:
+                await asyncio.wait_for(http_stream.close(), timeout=1)
+        assert caught.value.__cause__ is error
+        assert create.await_count == 1, "A malformed 403 body must not turn a rejection into a retryable parser error"
+        assert await http_stream.close() is None
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("start", ["emit", "update", "mixed"])
     async def test_close_recovers_drained_start_payload_and_preserves_final_content(self, http_stream, start):
         payloads = []
@@ -472,88 +846,96 @@ class TestHttpStream:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("deadline_expires", [False, True])
     async def test_close_observes_active_recovery_before_the_recorded_error(
-        self, http_stream, deadline_expires, caplog
+        self, http_stream, mock_api_client, cleanup_stream_tasks, deadline_expires, caplog
     ):
+        failed = asyncio.Event()
         started = asyncio.Event()
         release = asyncio.Event()
-        waiting = asyncio.Event()
-        attempts = 0
+        requests = []
+        recovery = []
+        initial = OSError("Unavailable")
 
         async def send(conversation_id, activity):
-            nonlocal attempts
-            attempts += 1
-            if attempts <= 8:
-                raise OSError("Unavailable")
-            if attempts == 9:
+            requests.append(activity.model_dump())
+            if len(requests) <= 8:
+                if len(requests) == 8:
+                    failed.set()
+                raise initial
+            if len(requests) == 9:
+                task = asyncio.current_task()
+                assert task is not None
+                recovery.append(task)
                 started.set()
                 await release.wait()
             return SentActivity(id="recovered", activity_params=activity)
 
-        http_stream._client.conversations.create_activity = AsyncMock(side_effect=send)
-        wait = http_stream._state_changed.wait
-
-        async def observe_wait():
-            waiting.set()
-            await wait()
-
+        mock_api_client.conversations.create_activity = AsyncMock(side_effect=send)
         with patch("microsoft_teams.apps.utils.retry.asyncio.sleep", new_callable=AsyncMock):
             http_stream.emit("Before outage")
-            await http_stream._pending
+            await asyncio.wait_for(failed.wait(), timeout=1)
             http_stream.emit(" recovered")
             await asyncio.wait_for(started.wait(), timeout=1)
             if deadline_expires:
                 http_stream._total_wait_timeout = 0.01
-            with patch.object(http_stream._state_changed, "wait", side_effect=observe_wait):
-                closing = asyncio.create_task(http_stream.close())
-                try:
-                    await asyncio.wait_for(waiting.wait(), timeout=1)
-                    assert not closing.done()
-                    assert attempts == 9
-                    if deadline_expires:
-                        assert await asyncio.wait_for(closing, timeout=1) is None
-                        assert http_stream._lock.locked()
-                        assert not http_stream._retired
-                        assert isinstance(http_stream._first_request_failure, OSError)
-                        assert sum("Timeout while waiting" in record.message for record in caplog.records) == 1
+            closing = asyncio.create_task(http_stream.close())
+            try:
+                if deadline_expires:
+                    with pytest.raises(OSError) as caught:
+                        await asyncio.wait_for(closing, timeout=1)
+                    assert caught.value is initial
+                    assert sum("Timeout while waiting" in record.message for record in caplog.records) == 1
+                    http_stream.emit("Fresh")
+                    result = await asyncio.wait_for(http_stream.close(), timeout=1)
                     release.set()
-                    if deadline_expires:
-                        await http_stream._pending
-                        result = await asyncio.wait_for(http_stream.close(), timeout=1)
-                    else:
-                        result = await asyncio.wait_for(closing, timeout=1)
-                finally:
+                    await asyncio.wait_for(recovery[0], timeout=1)
+                    assert await http_stream.close() is result
+                else:
+                    done, _ = await asyncio.wait({closing}, timeout=0.01)
+                    assert not done, "Close must wait for active recovery, not raise the earlier failure"
+                    assert len(requests) == 9
                     release.set()
-                    closing.cancel()
-                    await asyncio.gather(closing, return_exceptions=True)
-        assert result.activity_params.text == "Before outage recovered"
-        assert attempts == 10
+                    result = await asyncio.wait_for(closing, timeout=1)
+            finally:
+                release.set()
+        assert result is not None
+        assert result.activity_params.text == ("Fresh" if deadline_expires else "Before outage recovered")
+        assert len(requests) == (11 if deadline_expires else 10)
 
     @pytest.mark.asyncio
-    async def test_close_recovery_preserves_errors_after_assigning_a_stream_id(self, http_stream):
+    @pytest.mark.parametrize("closers", [1, 2])
+    async def test_close_finalizes_a_recovered_start_when_a_later_chunk_fails(
+        self, http_stream, mock_api_client, cleanup_stream_tasks, closers
+    ):
+        failed = asyncio.Event()
         initial = OSError("Startup unavailable")
         latest = OSError("Content send failed")
 
         async def send(conversation_id, activity):
             if create.await_count <= 8:
+                if create.await_count == 8:
+                    failed.set()
                 raise initial
             if create.await_count == 9 or isinstance(activity, MessageActivityInput):
                 return SentActivity(id="recovered", activity_params=activity)
             raise latest
 
         create = AsyncMock(side_effect=send)
-        http_stream._client.conversations.create_activity = create
+        mock_api_client.conversations.create_activity = create
         with patch("microsoft_teams.apps.utils.retry.asyncio.sleep", new_callable=AsyncMock):
             http_stream.update("Thinking")
             http_stream.emit("Answer")
-            await http_stream._pending
-            with pytest.raises(OSError) as caught:
-                await asyncio.wait_for(http_stream.close(), timeout=1)
+            await asyncio.wait_for(failed.wait(), timeout=1)
+            results = await asyncio.wait_for(
+                asyncio.gather(*(http_stream.close() for _ in range(closers)), return_exceptions=True), timeout=1
+            )
 
-        assert caught.value is latest
-        assert create.await_count == 17
-        assert http_stream._id == "recovered"
-        assert http_stream._first_request_failure is None
-        assert not http_stream._retired
+        assert not any(isinstance(result, BaseException) for result in results)
+        finals = [call.args[1] for call in create.await_args_list if isinstance(call.args[1], MessageActivityInput)]
+        assert len(finals) == 1
+        assert finals[0].id == "recovered" and finals[0].text == "Answer"
+        finalized = [result for result in results if result is not None]
+        assert len(finalized) == 1 and finalized[0].activity_params.text == "Answer"
+        assert results.count(None) == closers - 1
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("recover", ["emit", "close"])
@@ -576,6 +958,38 @@ class TestHttpStream:
         assert http_stream._first_request_failure is None
         assert http_stream._pending_start is None
         assert create.await_count == 9
+
+    @pytest.mark.asyncio
+    async def test_400_after_the_stream_starts_keeps_its_retries(
+        self, http_stream, mock_api_client, cleanup_stream_tasks
+    ):
+        initial_sent = asyncio.Event()
+        chunk_started = asyncio.Event()
+        sending = []
+        error = _http_error(400)
+
+        async def send(conversation_id, activity):
+            if create.await_count == 1:
+                initial_sent.set()
+                return SentActivity(id="started-id", activity_params=activity)
+            assert activity.id == "started-id"
+            task = asyncio.current_task()
+            assert task is not None
+            sending.append(task)
+            chunk_started.set()
+            raise error
+
+        create = AsyncMock(side_effect=send)
+        mock_api_client.conversations.create_activity = create
+        with patch("microsoft_teams.apps.utils.retry.asyncio.sleep", new_callable=AsyncMock):
+            http_stream.emit("First")
+            await asyncio.wait_for(initial_sent.wait(), timeout=1)
+            http_stream.emit(" second")
+            await asyncio.wait_for(chunk_started.wait(), timeout=1)
+            with pytest.raises(HTTPStatusError) as caught:
+                await asyncio.wait_for(sending[0], timeout=1)
+            assert caught.value is error
+            assert create.await_count == 9, "Post-start 400 chunks keep their eight-attempt retry budget"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("body", [b"", b"not-json", b'{"error": null}'])
@@ -792,7 +1206,7 @@ class TestHttpStream:
         stream = HttpStream(mock_api_client, conversation_reference)
 
         with pytest.raises(expected) as exc_info:
-            await stream._send_with_retry(TypingActivityInput(text="hi"))
+            await stream._send_with_retry(TypingActivityInput(text="hi"), cycle=stream._cycle_id)
 
         assert type(exc_info.value) is expected
         assert exc_info.value.__cause__ is error
@@ -816,7 +1230,7 @@ class TestHttpStream:
         stream = HttpStream(mock_api_client, conversation_reference)
 
         with pytest.raises(TerminalStreamError):
-            await stream._send(TypingActivityInput(text="hi"))
+            await stream._send(TypingActivityInput(text="hi"), cycle=stream._cycle_id)
 
     @pytest.mark.asyncio
     async def test_final_send_timeout_updates_original_message_in_place(
@@ -1447,14 +1861,20 @@ class TestHttpStreamReplyChain:
     @pytest.mark.parametrize("start", ["emit", "update"])
     async def test_close_deadline_bounds_a_never_settling_recovery_request(self, ref, start, caplog):
         requests = []
+        failures = []
+        failed = asyncio.Event()
         recovery_started = asyncio.Event()
         recovery_cancelled = asyncio.Event()
+        recovery = []
         never = asyncio.Event()
 
         async def handle(request):
             requests.append(json.loads(request.content))
             if len(requests) <= 8:
                 return Response(503)
+            task = asyncio.current_task()
+            assert task is not None
+            recovery.append(task)
             recovery_started.set()
             try:
                 await never.wait()
@@ -1464,33 +1884,41 @@ class TestHttpStreamReplyChain:
             return Response(201, json={"id": "unreachable"})
 
         async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle), timeout=None) as http:
+
+            async def record_response(response):
+                try:
+                    response.raise_for_status()
+                except HTTPStatusError as error:
+                    failures.append(error)
+                    if len(failures) == 8:
+                        failed.set()
+                    raise
+
             stream = HttpStream(
                 ApiClient(ref.service_url, Client(_http=http)), ref, StreamOptions(StreamReplyChain("chat/id", "100"))
             )
+            http.event_hooks["response"].append(record_response)
             with patch("microsoft_teams.apps.utils.retry.asyncio.sleep", new_callable=AsyncMock):
                 getattr(stream, start)("Pending response")
-                await stream._pending
-                initial = stream._first_request_failure
-                assert isinstance(initial, HTTPStatusError)
+                await asyncio.wait_for(failed.wait(), timeout=1)
+                initial = failures[-1]
                 stream._total_wait_timeout = 0.01
                 closing = asyncio.create_task(stream.close())
                 try:
                     await asyncio.wait_for(recovery_started.wait(), timeout=1)
                     done, _ = await asyncio.wait({closing}, timeout=0.25)
                     assert closing in done, "Close deadline must bound the never-settling recovery request"
-                    assert closing.result() is None
-                    assert stream._pending is not None and not stream._pending.done()
-                    assert stream._lock.locked()
-                    assert stream._id is None and not stream._retired
-                    assert stream._first_request_failure is initial
+                    with pytest.raises(HTTPStatusError) as caught:
+                        closing.result()
+                    assert caught.value is initial
+                    assert not recovery[0].done()
+                    assert not stream.closed and stream.count == 0
                     assert not recovery_cancelled.is_set()
                     assert len(requests) == 9
                     assert requests[-1]["text"] == "Pending response"
                     assert sum("Timeout while waiting" in record.message for record in caplog.records) == 1
                 finally:
-                    tasks = [closing]
-                    if stream._pending is not None:
-                        tasks.append(stream._pending)
+                    tasks = [closing, *recovery]
                     for task in tasks:
                         task.cancel()
                     await asyncio.gather(*tasks, return_exceptions=True)
@@ -1675,15 +2103,15 @@ class TestHttpStreamReplyChain:
             stream.emit("Answer")
             await stream._pending
             with patch("microsoft_teams.apps.utils.retry.asyncio.sleep", new_callable=AsyncMock) as sleep:
-                with pytest.raises(TerminalStreamError if status in (400, 403) else HTTPStatusError) as caught:
+                with pytest.raises(TerminalStreamError if status == 403 else HTTPStatusError) as caught:
                     await stream.close()
 
-        attempts = 1 if status in (400, 403) else 5
+        attempts = 1 if status == 403 else 5
         assert len(requests) == 1 + attempts
         assert [(method, path) for method, path, _ in requests] == [("POST", chain_path)] * (1 + attempts)
         assert all(payload["id"] == "stream-1" and payload["type"] == "message" for _, _, payload in requests[1:])
         assert sleep.await_count == attempts - 1
-        if status in (400, 403):
+        if status == 403:
             assert caught.value.__cause__ is failures[-1]
         else:
             assert caught.value is failures[-1]
@@ -1797,7 +2225,7 @@ class TestHttpStreamReplyChain:
         stream = HttpStream(api_client, channel_ref, StreamOptions(reply_chain))
 
         with pytest.raises(HTTPStatusError):
-            await stream._send(TypingActivityInput(text="one").add_stream_update(1))
+            await stream._send(TypingActivityInput(text="one").add_stream_update(1), cycle=stream._cycle_id)
 
         api_client.conversations.create_activity.assert_not_called()
 
@@ -1814,7 +2242,7 @@ class TestHttpStreamReplyChain:
         stream = HttpStream(api_client, chat_ref, StreamOptions(reply_chain))
 
         with pytest.raises(HTTPStatusError):
-            await stream._send(TypingActivityInput(text="one").add_stream_update(1))
+            await stream._send(TypingActivityInput(text="one").add_stream_update(1), cycle=stream._cycle_id)
 
         api_client.conversations.create_activity.assert_not_called()
 
@@ -1827,7 +2255,7 @@ class TestHttpStreamReplyChain:
         stream = HttpStream(api_client, channel_ref, StreamOptions(channel_reply_chain))
 
         with pytest.raises((HTTPStatusError, TerminalStreamError)):
-            await stream._send(TypingActivityInput(text="one").add_stream_update(1))
+            await stream._send(TypingActivityInput(text="one").add_stream_update(1), cycle=stream._cycle_id)
 
         api_client.conversations._create_reply_chain_activity.assert_called_once()
         api_client.conversations.create_activity.assert_not_called()
@@ -1839,7 +2267,7 @@ class TestHttpStreamReplyChain:
         stream = HttpStream(api_client, channel_ref, StreamOptions(channel_reply_chain))
 
         with pytest.raises(HTTPStatusError):
-            await stream._send(TypingActivityInput(text="one").add_stream_update(1))
+            await stream._send(TypingActivityInput(text="one").add_stream_update(1), cycle=stream._cycle_id)
 
         api_client.conversations._create_reply_chain_activity.assert_called_once()
         api_client.conversations.create_activity.assert_called_once()
@@ -1851,6 +2279,6 @@ class TestHttpStreamReplyChain:
         stream = HttpStream(api_client, ref, StreamOptions(reply_chain))
 
         with pytest.raises(TerminalStreamError if status_code == 400 else HTTPStatusError):
-            await stream._send(TypingActivityInput(text="one").add_stream_update(1))
+            await stream._send(TypingActivityInput(text="one").add_stream_update(1), cycle=stream._cycle_id)
 
         api_client.conversations.create_activity.assert_not_called()

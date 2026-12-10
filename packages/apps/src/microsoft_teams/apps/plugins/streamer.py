@@ -124,14 +124,20 @@ class StreamerProtocol(Protocol):
         Recognized streaming-timeout responses retain their existing recovery behavior.
         For other failures, such as network errors or HTTP 404, 429, or 5xx responses, buffered content is kept.
         The next emit() or update() retries the buffered response.
-        If such a failure remains before a stream ID is assigned, close() makes one final start attempt.
-        That attempt uses the configured retry policy.
+        If a failure remains before a stream ID exists, close() makes one final start attempt using the retry policy.
+        Overlapping close calls share that final start attempt.
         If that attempt fails, close() raises the latest error.
+        At the 30-second deadline, close() raises a recorded start failure or otherwise returns None.
+        The deadline does not cancel the in-flight request.
+        If no failure is recorded by then, close() stops.
+        A failure recorded later is retried by the next emit() or update() with the buffered response.
         Reporting a failed start discards its buffered content.
         Subsequent closes neither resend nor raise that failure.
+        If the start request was still pending when close() reported its failure, a later success is not finalized.
+        That message is left to the Teams service's streaming timeout.
         The next emit() or update() starts a fresh response.
 
-        Closing is idempotent until the next emit or update.
+        Calling close() again does nothing until the next emit() or update().
         Emitting or updating after close starts a new streamed response using the same stream instance.
         """
         ...

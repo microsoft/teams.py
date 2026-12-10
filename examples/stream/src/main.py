@@ -120,9 +120,14 @@ async def handle_message(ctx: ActivityContext[MessageActivity]):
         # The default also closes automatically on normal return.
         # Created streams require explicit close.
         # Finals are spaced because the service can throttle simultaneous finalization in one conversation.
-        await ctx.stream.close()
-        await asyncio.sleep(1)
-        await matching.close()
+        try:
+            await ctx.stream.close()
+        finally:
+            await asyncio.sleep(1)
+            try:
+                await matching.close()
+            except Exception:
+                logger.exception("Failed to close the match-level stream")
         return
 
     if should_run_multi_stream(ctx.activity.text):

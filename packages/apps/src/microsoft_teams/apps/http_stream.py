@@ -101,6 +101,8 @@ class HttpStream(StreamerProtocol):
         self._client = client.from_service_url(ref.service_url)
         self._events = EventEmitter[StreamerEvent]()
 
+        self._cycle_id = 0
+        self._flush_tasks: set[asyncio.Task[None]] = set()
         self._result: Optional[SentActivity] = None
         self._lock = asyncio.Lock()
         self._timeout: Optional[asyncio.TimerHandle] = None
@@ -111,17 +113,35 @@ class HttpStream(StreamerProtocol):
         self._timed_out = False
         self._reset_current_stream()
 
+    def _start_next_cycle(self) -> None:
+        self._cycle_id += 1
+        self._lock = asyncio.Lock()
+        self._pending = None
+        if self._timeout is not None:
+            self._timeout.cancel()
+        self._timeout = None
+        self._queue: deque[Union[MessageActivityInput, TypingActivityInput, str]] = deque()
+        self._state_changed.set()
+
     def _reset_current_stream(self) -> None:
         """Reset per-message state for the current stream cycle."""
+        self._start_next_cycle()
         self._first_request_failure: Optional[Exception] = None
         self._pending_start: Optional[TypingActivityInput] = None
+        self._close_start_attempted = False
         self._retired = False
         self._index = 1
         self._id: Optional[str] = None
         self._text: str = ""
         self._channel_data: ChannelData = ChannelData()
         self._final_activity: Optional[MessageActivityInput] = None
-        self._queue: deque[Union[MessageActivityInput, TypingActivityInput, str]] = deque()
+
+    def _schedule_flush(self, retry_start: bool = False) -> asyncio.Task[None]:
+        pending = asyncio.create_task(self._flush(retry_start=retry_start, cycle=self._cycle_id))
+        self._pending = pending
+        self._flush_tasks.add(pending)
+        pending.add_done_callback(self._flush_tasks.discard)
+        return pending
 
     def _reset_stream_for_next_stream(self) -> None:
         """Prepare the stream instance to start a new stream cycle."""
@@ -188,7 +208,7 @@ class HttpStream(StreamerProtocol):
 
         if not self._pending and not self._timeout:
             # Schedule a flush immediately when no timeout is set (first emit)
-            self._pending = asyncio.create_task(self._flush())
+            self._schedule_flush()
 
     def update(self, text: str, text_format: Optional[TextFormat] = None) -> None:
         """
@@ -222,12 +242,12 @@ class HttpStream(StreamerProtocol):
         self._queue = deque(item for item in self._queue if not isinstance(item, MessageActivityInput))
         self._final_activity = None
 
-    async def _wait_for_id_and_queue(self):
+    async def _wait_for_id_and_queue(self, deadline: float, cycle: int):
         """Wait until _id is set, the queue is empty, and no flush is in progress, with a total timeout."""
 
         async def _poll():
             while self._queue or not self._id or self._lock.locked():
-                if self._retired:
+                if self._retired or cycle != self._cycle_id:
                     return
                 if not self._lock.locked() and self._pending is None:
                     if self._first_request_failure is not None or (self._timed_out and self._id is None):
@@ -236,13 +256,22 @@ class HttpStream(StreamerProtocol):
                 self._state_changed.clear()
 
         try:
-            await asyncio.wait_for(_poll(), timeout=self._total_wait_timeout)
+            await asyncio.wait_for(_poll(), timeout=max(0.0, deadline - asyncio.get_running_loop().time()))
+            if cycle != self._cycle_id or self._retired:
+                return False
             return True
         except asyncio.TimeoutError:
+            if cycle != self._cycle_id or self._retired:
+                return False
             logger.warning(
                 "Timeout while waiting for _id to be set, queue to be empty, and flush to complete, cannot close stream"
             )
-            return False
+            error = self._first_request_failure
+            if error is None:
+                return False
+            self._reset_current_stream()
+            self._retired = True
+        raise error
 
     async def close(self) -> Optional[SentActivity]:
         """
@@ -252,18 +281,24 @@ class HttpStream(StreamerProtocol):
         Recognized streaming-timeout responses retain their existing recovery behavior.
         For other failures, such as network errors or HTTP 404, 429, or 5xx responses, buffered content is kept.
         The next emit() or update() retries the buffered response.
-        If such a failure remains before a stream ID is assigned, close() makes one final start attempt.
-        That attempt uses the configured retry policy.
+        If a failure remains before a stream ID exists, close() makes one final start attempt using the retry policy.
+        Overlapping close calls share that final start attempt.
         If that attempt fails, close() raises the latest error.
+        At the 30-second deadline, close() raises a recorded start failure or otherwise returns None.
+        The deadline does not cancel the in-flight request.
+        If no failure is recorded by then, close() stops.
+        A failure recorded later is retried by the next emit() or update() with the buffered response.
         Reporting a failed start discards its buffered content.
         Subsequent closes neither resend nor raise that failure.
+        If the start request was still pending when close() reported its failure, a later success is not finalized.
+        That message is left to the Teams service's streaming timeout.
         The next emit() or update() starts a fresh response.
 
-        Closing is idempotent until the next emit or update.
+        Calling close() again does nothing until the next emit() or update().
         Emitting or updating after close starts a new streamed response using the same stream instance.
 
-        A Plan timeout or final Plan conflict raises once and retires the failed
-        cycle. Further closes return None until the next emit or update.
+        A Plan timeout or final Plan conflict raises once and retires the failed cycle.
+        Further closes return None until the next emit or update.
         """
         if self.closed:
             logger.debug("stream already closed with result")
@@ -279,16 +314,18 @@ class HttpStream(StreamerProtocol):
             return None
 
         # Wait until _id is set, queue is empty, and no flush is in progress
-        result = await self._wait_for_id_and_queue()
+        cycle = self._cycle_id
+        deadline = asyncio.get_running_loop().time() + self._total_wait_timeout
+        result = await self._wait_for_id_and_queue(deadline, cycle)
         if self._retired or not result:
             return None
         if self._first_request_failure is not None and not self._has_terminal_start_failure():
-            pending = asyncio.create_task(self._flush(retry_start=True))
-            self._pending = pending
-            result = await self._wait_for_id_and_queue()
+            if not self._close_start_attempted:
+                self._close_start_attempted = True
+                self._schedule_flush(retry_start=True)
+            result = await self._wait_for_id_and_queue(deadline, cycle)
             if self._retired or not result:
                 return None
-            await pending
         if self._first_request_failure is not None:
             error = self._first_request_failure
             self._reset_current_stream()
@@ -307,25 +344,31 @@ class HttpStream(StreamerProtocol):
 
         # Build final message from the last emitted MessageActivityInput (last wins)
         if self._timed_out:
-            res = await self._send_final()
+            res = await self._send_final(cycle=cycle)
         else:
             activity = self._final_activity or MessageActivityInput()
             activity.with_text(self._text).with_channel_data(self._channel_data)
             activity.id = self._id
             activity.add_stream_final()
             try:
-                res = await self._send_with_retry(activity)
+                res = await self._send_with_retry(activity, cycle=cycle)
             except PlanConflictStreamError:
-                if any(isinstance(entity, PlanInfoEntity) for entity in activity.entities or []):
+                if cycle == self._cycle_id and any(
+                    isinstance(entity, PlanInfoEntity) for entity in activity.entities or []
+                ):
                     self._reset_current_stream()
                     self._retired = True
                 raise
             except StreamTimedOutError:
+                if cycle != self._cycle_id:
+                    raise
                 # The final streamed send tripped the ten-minute limit. Update the original
                 # message in place with the buffered content: reuse the id and drop the
                 # streamInfo entity + stream channel data so this routes to update, not create.
-                res = await self._send_final()
+                res = await self._send_final(cycle=cycle)
 
+        if cycle != self._cycle_id:
+            return res
         # Emit close event
         self._events.emit("close", res)
 
@@ -340,15 +383,17 @@ class HttpStream(StreamerProtocol):
         self,
         activity: Union[TypingActivityInput, MessageActivityInput],
         options: Optional[RetryOptions] = None,
+        *,
+        cycle: int,
     ) -> SentActivity:
         """Send through retry, excluding terminal stream errors and Plan conflicts."""
         return await retry(
-            lambda: self._send(activity),
+            lambda: self._send(activity, cycle=cycle),
             options=options or RetryOptions(),
             non_retryable=(TerminalStreamError, PlanConflictStreamError),
         )
 
-    async def _send_final(self) -> SentActivity:
+    async def _send_final(self, *, cycle: int) -> SentActivity:
         """Finalize the buffered stream content as a plain message update.
 
         This fallback is only valid for ordinary streamed content. If the buffered final
@@ -371,19 +416,23 @@ class HttpStream(StreamerProtocol):
         activity.id = self._id
         activity.entities = [e for e in (activity.entities or []) if e.type != "streaminfo"]
         activity.channel_data = None
-        return await self._send_with_retry(activity)
+        return await self._send_with_retry(activity, cycle=cycle)
 
-    async def _flush(self, retry_start: bool = False) -> None:
+    async def _flush(self, retry_start: bool = False, *, cycle: int) -> None:
         """
         Flush the current activity queue.
 
         retry_start allows a failed response start to be retried after its queued activities were drained.
         """
+        if cycle != self._cycle_id:
+            return
+        lock = self._lock
+        latest_update = None
         # If there are no items in the queue, nothing to flush
-        if self._lock.locked():
+        if lock.locked():
             return
 
-        await self._lock.acquire()
+        await lock.acquire()
 
         try:
             if self._has_terminal_start_failure() or (not self._queue and not retry_start):
@@ -430,6 +479,9 @@ class HttpStream(StreamerProtocol):
             ):
                 informative_updates.append(self._pending_start.model_copy(deep=True))
 
+            if informative_updates:
+                latest_update = informative_updates[-1].model_copy(deep=True)
+
             # Streamed text chunks use last-emitted-message-wins for text_format (same as
             # attachments/entities/etc.), so they render like the final message.
             text_format = self._final_activity.text_format if self._final_activity else None
@@ -437,6 +489,8 @@ class HttpStream(StreamerProtocol):
             # Send informative updates immediately. Each carries its own text_format, so keep the update's own value.
             for typing_update in informative_updates:
                 await self._send_activity(typing_update)
+                if cycle != self._cycle_id:
+                    return
 
             # Send the combined text chunk
             if self._text:
@@ -444,20 +498,28 @@ class HttpStream(StreamerProtocol):
                 if text_format:
                     to_send.with_text_format(text_format)
                 await self._send_activity(to_send)
+                if cycle != self._cycle_id:
+                    return
 
             # If more queued, schedule another flush
             if self._queue and not self._timeout:
-                self._timeout = asyncio.get_running_loop().call_later(0.5, lambda: asyncio.create_task(self._flush()))
+                self._timeout = asyncio.get_running_loop().call_later(0.5, self._schedule_flush)
 
         except Exception as error:
+            if cycle != self._cycle_id:
+                logger.exception("Stream flush failed after its cycle retired")
+                return
             if self._id is not None:
                 raise
             self._first_request_failure = error
+            if latest_update is not None:
+                self._pending_start = latest_update
             logger.exception("Stream startup failed")
         finally:
             # Reset flushing flag so future emits can trigger another flush
-            self._pending = None
-            self._lock.release()
+            if cycle == self._cycle_id:
+                self._pending = None
+            lock.release()
             self._state_changed.set()
 
     async def _send_activity(self, to_send: TypingActivityInput):
@@ -467,6 +529,7 @@ class HttpStream(StreamerProtocol):
         Args:
             activity: The activity to send.
         """
+        cycle = self._cycle_id
         if self._id is None:
             self._pending_start = to_send.model_copy(deep=True)
         if self._id:
@@ -477,10 +540,14 @@ class HttpStream(StreamerProtocol):
             res = await self._send_with_retry(
                 to_send,
                 RetryOptions(max_delay=4.0, jitter_type="none", max_attempts=8),
+                cycle=cycle,
             )
         except StreamTimedOutError:
-            self._first_request_failure = None
-            self._pending_start = None
+            if cycle == self._cycle_id:
+                self._first_request_failure = None
+                self._pending_start = None
+            return
+        if cycle != self._cycle_id:
             return
         self._first_request_failure = None
         self._pending_start = None
@@ -515,7 +582,7 @@ class HttpStream(StreamerProtocol):
                 raise
         return await self._client.conversations.create_activity(self._ref.conversation.id, to_send)
 
-    async def _send(self, to_send: Union[TypingActivityInput, MessageActivityInput]) -> SentActivity:
+    async def _send(self, to_send: Union[TypingActivityInput, MessageActivityInput], *, cycle: int) -> SentActivity:
         """
         Send or update an activity to the Teams conversation.
 
@@ -540,7 +607,7 @@ class HttpStream(StreamerProtocol):
 
             return SentActivity.merge(to_send, res)
         except HTTPStatusError as e:
-            if e.response.status_code == 400:
+            if e.response.status_code == 400 and not to_send.id:
                 try:
                     message = e.response.json().get("error", {}).get("message")
                 except (ValueError, AttributeError):
@@ -564,14 +631,16 @@ class HttpStream(StreamerProtocol):
                 message = ""
                 try:
                     message = e.response.json().get("error", {}).get("message", "")
-                except ValueError:
+                except (ValueError, AttributeError):
                     # 403 with an empty or non-JSON body: treat as an unknown stream error.
                     pass
-
+                if not isinstance(message, str):
+                    message = ""
                 normalized = message.lower()
 
                 if "exceeded streaming time" in normalized:
-                    self._timed_out = True
+                    if cycle == self._cycle_id:
+                        self._timed_out = True
                     logger.warning(
                         "The bot failed to complete the streaming process within the strict time limit of ten minutes."
                     )
