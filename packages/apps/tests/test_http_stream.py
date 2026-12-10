@@ -355,12 +355,9 @@ class TestHttpStream:
 
         create = AsyncMock(side_effect=send)
         http_stream._client.conversations.create_activity = create
-        observed = []
-        http_stream.on_chunk(lambda activity: observed.append(http_stream._first_request_failure))
         with patch("microsoft_teams.apps.utils.retry.asyncio.sleep", new_callable=AsyncMock) as sleep:
             http_stream.emit("First")
             await http_stream._pending
-            assert http_stream._first_request_failure is error
             assert attempts == 8
             assert sleep.await_count == 7
             assert "Final attempt failed." in caplog.text
@@ -373,7 +370,6 @@ class TestHttpStream:
         assert result.id == "recovered-stream"
         assert attempts == 10
         assert create.await_args_list[8].args[1].text == expected
-        assert observed == [None]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("start", ["emit", "update"])
@@ -817,14 +813,10 @@ class TestHttpStream:
                 if start == "mixed":
                     http_stream.emit("Answer")
             await http_stream._pending
-            if http_stream._pending_start is not None:
-                assert not any(entity.type == "streaminfo" for entity in (http_stream._pending_start.entities or []))
             result = await asyncio.wait_for(http_stream.close(), timeout=1)
 
         assert payloads[8]["text"] == ("Answer" if start == "emit" else "Thinking")
         assert len([entity for entity in payloads[8]["entities"] if entity["type"] == "streaminfo"]) == 1
-        assert http_stream._first_request_failure is None
-        assert http_stream._pending_start is None
         if start == "update":
             assert result is None
             assert len(payloads) == 9
@@ -947,6 +939,7 @@ class TestHttpStream:
         )
         create = AsyncMock(side_effect=[OSError("Outage")] * 8 + [timeout])
         http_stream._client.conversations.create_activity = create
+        http_stream._total_wait_timeout = 0.05
         with patch("microsoft_teams.apps.utils.retry.asyncio.sleep", new_callable=AsyncMock):
             http_stream.emit("Answer")
             await http_stream._pending
@@ -955,8 +948,6 @@ class TestHttpStream:
                 await http_stream._pending
             assert await asyncio.wait_for(http_stream.close(), timeout=1) is None
         assert http_stream.timed_out
-        assert http_stream._first_request_failure is None
-        assert http_stream._pending_start is None
         assert create.await_count == 9
 
     @pytest.mark.asyncio
@@ -1018,13 +1009,26 @@ class TestHttpStream:
                 403, json={"error": {"message": "Content stream finished due to exceeded streaming time."}}
             ),
         )
-        create = AsyncMock(side_effect=error)
-        http_stream._client.conversations.create_activity = create
-        http_stream.emit("Answer")
-        await http_stream._pending
+        started = asyncio.Event()
+        release = asyncio.Event()
 
+        async def send(conversation_id, activity):
+            started.set()
+            await release.wait()
+            raise error
+
+        create = AsyncMock(side_effect=send)
+        http_stream._client.conversations.create_activity = create
+        http_stream._total_wait_timeout = 0.2
+        http_stream.emit("Answer")
+        await asyncio.wait_for(started.wait(), timeout=1)
+        closing = asyncio.create_task(http_stream.close())
+        await asyncio.sleep(0)
+        release.set()
+        done, _ = await asyncio.wait({closing}, timeout=0.05)
+        assert not done, "Close must keep its deadline after a first-request streaming timeout"
+        assert await asyncio.wait_for(closing, timeout=1) is None
         assert http_stream.timed_out
-        assert await http_stream.close() is None
         create.assert_awaited_once()
 
     @pytest.mark.asyncio

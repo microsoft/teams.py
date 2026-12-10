@@ -51,9 +51,7 @@ class ContextStreamer(ContextStreamerProtocol):
         return stream
 
     def _on_stream_created(self, handler: Callable[[StreamerProtocol], None]) -> None:
-        """Attach the app's child subscription hook once, without replacing an existing hook."""
-        if self._stream_created_handler is not None:
-            raise RuntimeError("The stream creation handler is already registered.")
+        """Attach the app's child subscription hook."""
         self._stream_created_handler = handler
 
     @property

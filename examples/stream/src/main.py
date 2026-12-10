@@ -44,10 +44,6 @@ SECOND_STREAM_MESSAGES = [
     "[stream 2] The handler explicitly closes this stream too.",
 ]
 
-PLACEMENT_STREAM_MESSAGES = [
-    "first part. ",
-]
-
 STREAM_FINAL_MESSAGE = "Final part."
 
 EXTENDED_MARKDOWN_MESSAGES = [
@@ -105,10 +101,9 @@ async def handle_message(ctx: ActivityContext[MessageActivity]):
         ctx.stream.update("Default stream: preparing a response...")
         matching.update("Match-level child: preparing a response...")
 
-        for message in PLACEMENT_STREAM_MESSAGES:
-            await asyncio.sleep(1)
-            ctx.stream.emit(f"Default stream: {message}")
-            matching.emit(f"Match-level child: {message}")
+        await asyncio.sleep(1)
+        ctx.stream.emit("Default stream: first part. ")
+        matching.emit("Match-level child: first part. ")
 
         await asyncio.sleep(1)
         ctx.stream.emit(

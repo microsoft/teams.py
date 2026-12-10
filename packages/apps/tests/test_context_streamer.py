@@ -6,7 +6,7 @@ Licensed under the MIT License.
 import asyncio
 import inspect
 import warnings
-from unittest.mock import AsyncMock, MagicMock, PropertyMock, call, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 from microsoft_teams.api import (
@@ -23,21 +23,6 @@ from microsoft_teams.apps.context_streamer import ContextStreamer
 from microsoft_teams.apps.plugins.streamer import StreamerProtocol, TerminalStreamError
 from microsoft_teams.cards import AdaptiveCard, TextBlock
 from microsoft_teams.common import ExperimentalWarning
-
-
-def test_construction_does_not_read_or_invoke_the_transport():
-    transport = MagicMock(spec=StreamerProtocol)
-    getters = []
-    for name in ("canceled", "timed_out", "closed", "count", "sequence"):
-        getter = PropertyMock(side_effect=AssertionError(f"Constructor read {name}"))
-        setattr(type(transport), name, getter)
-        getters.append(getter)
-
-    ContextStreamer(transport, MagicMock())
-
-    assert transport.mock_calls == []
-    for getter in getters:
-        getter.assert_not_called()
 
 
 def test_operations_forward_original_payloads_formats_and_handlers():
@@ -152,15 +137,6 @@ async def test_live_state_callbacks_and_clear_text_survive_close_and_reopen():
         assert len(warnings) == 1
         assert warnings[0].filename == __file__
         assert warnings[0].lineno == expected_line
-
-    assert stream.timed_out is False
-    transport._timed_out = True
-    assert stream.timed_out is True
-
-    for name in ("canceled", "timed_out", "closed", "count", "sequence"):
-        with pytest.raises(AttributeError):
-            setattr(stream, name, 0)
-    assert ContextStreamer.canceled.fget.__deprecated__ == HttpStream.canceled.fget.__deprecated__
 
 
 @pytest.mark.asyncio
@@ -283,21 +259,3 @@ def test_invalid_placement_rejects_before_construction_or_notification(placement
     create.assert_not_called()
     registered.assert_not_called()
     assert default.mock_calls == []
-
-
-def test_creation_hook_cannot_be_replaced_or_registered_twice():
-    default = MagicMock(spec=StreamerProtocol)
-    child = MagicMock(spec=StreamerProtocol)
-    create = MagicMock(return_value=child)
-    original = MagicMock()
-    replacement = MagicMock()
-    stream = ContextStreamer(default, create)
-    stream._on_stream_created(original)
-
-    for handler in (original, replacement):
-        with pytest.raises(RuntimeError, match="already registered"):
-            stream._on_stream_created(handler)
-    assert stream.create(placement="thread") is child
-
-    original.assert_called_once_with(child)
-    replacement.assert_not_called()

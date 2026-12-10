@@ -255,7 +255,7 @@ class HttpStream(StreamerProtocol):
                 if self._retired or cycle != self._cycle_id:
                     return
                 if not self._lock.locked() and self._pending is None:
-                    if self._first_request_failure is not None or (self._timed_out and self._id is None):
+                    if self._first_request_failure is not None:
                         return
                 await self._state_changed.wait()
                 self._state_changed.clear()
@@ -336,8 +336,6 @@ class HttpStream(StreamerProtocol):
             self._reset_current_stream()
             self._retired = True
             raise error
-        if self._timed_out and self._id is None:
-            return None
         has_content = (
             self._text != ""
             or (self._final_activity and self._final_activity.attachments)
