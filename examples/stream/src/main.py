@@ -119,8 +119,10 @@ async def handle_message(ctx: ActivityContext[MessageActivity]):
         )
         # The default also closes automatically on normal return.
         # Created streams require explicit close.
-        # The Teams service can throttle streams that send or finish simultaneously in the same conversation.
-        await asyncio.gather(ctx.stream.close(), matching.close())
+        # Finals are spaced because the service can throttle simultaneous finalization in one conversation.
+        await ctx.stream.close()
+        await asyncio.sleep(1)
+        await matching.close()
         return
 
     if should_run_multi_stream(ctx.activity.text):
