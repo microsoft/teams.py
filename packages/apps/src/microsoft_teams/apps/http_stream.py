@@ -322,14 +322,14 @@ class HttpStream(StreamerProtocol):
         cycle = self._cycle_id
         deadline = asyncio.get_running_loop().time() + self._total_wait_timeout
         result = await self._wait_for_id_and_queue(deadline, cycle)
-        if self._retired or not result:
+        if not result:
             return None
         if self._first_request_failure is not None and not self._has_terminal_start_failure():
             if not self._close_start_attempted:
                 self._close_start_attempted = True
                 self._schedule_flush(retry_start=True)
             result = await self._wait_for_id_and_queue(deadline, cycle)
-            if self._retired or not result:
+            if not result:
                 return None
         if self._first_request_failure is not None:
             error = self._first_request_failure
