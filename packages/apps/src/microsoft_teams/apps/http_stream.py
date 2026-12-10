@@ -46,7 +46,8 @@ class StreamReplyChain(NamedTuple):
     chat_or_channel_id: str
     """The id of the chat or channel the reply chain is in, from `channel_data.chat.id` or `channel_data.channel.id`.
 
-    Every chat-thread streamed request is sent here; channels use this only for the first request.
+    Every chat-thread streamed request is sent here; channels, or a reference without a conversation type,
+    use this only for the first request.
     The stream's conversation reference must be for the same conversation.
     Later channel requests and ordinary timeout recovery use the reference conversation.
     """
@@ -64,7 +65,10 @@ class StreamOptions:
     """
 
     reply_chain: Optional[StreamReplyChain] = None
-    """When set, chat streams use this reply chain for every streamed request; channel streams use it for the first."""
+    """When set, chat streams use this reply chain for every streamed request.
+
+    Channel streams, or a reference without a conversation type, use it only for the first request.
+    """
 
 
 class HttpStream(StreamerProtocol):
@@ -93,6 +97,7 @@ class HttpStream(StreamerProtocol):
             options (Optional[StreamOptions]): Options for the stream.
                 When `options.reply_chain` is set, every chat-thread streamed request uses that reply chain (thread).
                 Channel streams use the reply chain only for the first request.
+                So does a reference without a conversation type.
                 Later channel requests and ordinary timeout recovery use the conversation of `ref`.
         """
         super().__init__()
@@ -561,7 +566,9 @@ class HttpStream(StreamerProtocol):
         self, reply_chain: StreamReplyChain, to_send: Union[TypingActivityInput, MessageActivityInput]
     ) -> SentActivity:
         """
-        Send every chat-thread stream request, or the first channel stream request, to the reply chain (thread).
+        Send every stream request to the reply chain (thread) when the conversation type is present and not channel.
+
+        In a channel, or when the conversation type is missing, only the first request is sent there.
 
         In a channel, when the service answers HTTP 404 and the reply chain id is a plain non-zero number,
         the message is created in the conversation of the stream instead, once.
@@ -597,7 +604,10 @@ class HttpStream(StreamerProtocol):
         try:
             if to_send.id and not any(e.type == "streaminfo" for e in (to_send.entities or [])):
                 res = await self._client.conversations.update_activity(self._ref.conversation.id, to_send.id, to_send)
-            elif self._reply_chain and (not to_send.id or self._ref.conversation.conversation_type != "channel"):
+            elif self._reply_chain and (
+                not to_send.id
+                or (self._ref.conversation.conversation_type and self._ref.conversation.conversation_type != "channel")
+            ):
                 res = await self._create_in_reply_chain(self._reply_chain, to_send)
             else:
                 res = await self._client.conversations.create_activity(self._ref.conversation.id, to_send)

@@ -1924,7 +1924,7 @@ class TestHttpStreamReplyChain:
                     await asyncio.gather(*tasks, return_exceptions=True)
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("conversation_type", ["personal", "groupChat"])
+    @pytest.mark.parametrize("conversation_type", ["personal", "groupChat", "meeting"])
     async def test_keeps_every_chat_stream_request_in_the_reply_chain(
         self, api_client, ref, reply_chain, conversation_type
     ):
@@ -1949,6 +1949,30 @@ class TestHttpStreamReplyChain:
         assert all(call.args[2].id == "stream-1" for call in calls[1:])
         assert calls[-1].args[2].text == "onetwo"
         api_client.conversations.create_activity.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("conversation_type", [None, "", "channel"])
+    async def test_sends_only_the_first_request_to_the_reply_chain_without_a_chat_type(
+        self, api_client, ref, reply_chain, conversation_type
+    ):
+        ref.conversation.conversation_type = conversation_type
+        stream = HttpStream(api_client, ref, StreamOptions(reply_chain))
+
+        stream.emit("one")
+        await asyncio.sleep(0)
+        stream.emit("two")
+        await asyncio.sleep(0)
+        await stream.close()
+
+        chain_calls = api_client.conversations._create_reply_chain_activity.call_args_list
+        assert len(chain_calls) == 1
+        assert chain_calls[0].args[:2] == ("chat-id", "root-1")
+        assert isinstance(chain_calls[0].args[2], TypingActivityInput)
+        assert chain_calls[0].args[2].text == "one"
+        later = api_client.conversations.create_activity.call_args_list
+        assert len(later) == 2
+        assert all(call.args[0] == "conversation-id" and call.args[1].id == "stream-1" for call in later)
+        assert later[-1].args[1].text == "onetwo"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("scope", ["personal", "groupChat", "channel", "channel-fallback", "unplaced"])
