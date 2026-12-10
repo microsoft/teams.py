@@ -274,6 +274,10 @@ class ActivityContext(Generic[T]):
         In a channel, when the service answers HTTP 404,
         the first message of the stream is created in the inbound conversation instead.
         Without `channel_data.reply_chain.id` the stream is not placed in a reply chain.
+        The SDK closes the default stream after the handler returns normally.
+        If that close fails, the app reports the error and the activity processor raises it.
+        The HTTP adapter converts that failure to HTTP 500.
+        Await ``ctx.stream.close()`` inside the handler to catch its exception.
         ``create()`` returns an independent caller-managed stream, defaulting to thread placement.
         Use ``create(placement="match_level")`` to create a stream that matches the inbound level instead.
         Created streams are not automatically closed when the handler returns.

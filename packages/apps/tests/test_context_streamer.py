@@ -4,6 +4,7 @@ Licensed under the MIT License.
 """
 
 import asyncio
+import warnings
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, call, patch
 
 import pytest
@@ -20,6 +21,7 @@ from microsoft_teams.apps import HttpStream
 from microsoft_teams.apps.context_streamer import ContextStreamer
 from microsoft_teams.apps.plugins.streamer import StreamerProtocol, TerminalStreamError
 from microsoft_teams.cards import AdaptiveCard, TextBlock
+from microsoft_teams.common import ExperimentalWarning
 
 
 def test_construction_does_not_read_or_invoke_the_transport():
@@ -186,6 +188,38 @@ async def test_async_close_preserves_completion_result_error_and_cancellation(ou
 
 
 @pytest.mark.asyncio
+async def test_only_factory_calls_warn_with_the_threading_diagnostic():
+    default = MagicMock(spec=StreamerProtocol)
+    children = [MagicMock(spec=StreamerProtocol), MagicMock(spec=StreamerProtocol)]
+    create = MagicMock(side_effect=children)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", ExperimentalWarning)
+        stream = ContextStreamer(default, create)
+        assert stream.closed is default.closed
+        assert stream.count is default.count
+        assert stream.sequence is default.sequence
+        stream.emit("Default response")
+        stream.update("Thinking")
+        await stream.close()
+        assert caught == []
+
+        assert stream.create() is children[0]
+        assert stream.create(placement="match_level") is children[1]
+
+    assert len(caught) == 2
+    assert all(w.category is ExperimentalWarning for w in caught)
+    assert all("ExperimentalTeamsThreading" in str(w.message) for w in caught)
+    assert create.call_args_list == [call("thread"), call("match_level")]
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", ExperimentalWarning)
+        with pytest.raises(ExperimentalWarning, match="ExperimentalTeamsThreading"):
+            stream.create()
+    assert create.call_count == 2
+
+
+@pytest.mark.asyncio
 async def test_factory_returns_fresh_children_without_closing_or_replacing_the_default():
     default = MagicMock(spec=StreamerProtocol)
     children = [MagicMock(spec=StreamerProtocol), MagicMock(spec=StreamerProtocol)]
@@ -220,8 +254,9 @@ def test_invalid_placement_rejects_before_construction_or_notification(placement
     stream = ContextStreamer(default, create)
     stream._on_stream_created(registered)
 
-    with pytest.raises(ValueError, match="Unsupported stream placement"):
-        stream.create(placement=placement)
+    with pytest.warns(ExperimentalWarning, match="ExperimentalTeamsThreading"):
+        with pytest.raises(ValueError, match="Unsupported stream placement"):
+            stream.create(placement=placement)
 
     create.assert_not_called()
     registered.assert_not_called()

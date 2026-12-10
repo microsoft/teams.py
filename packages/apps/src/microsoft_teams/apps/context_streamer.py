@@ -6,6 +6,7 @@ Licensed under the MIT License.
 from typing import Awaitable, Callable, Optional, Union
 
 from microsoft_teams.api import MessageActivityInput, SentActivity, TextFormat, TypingActivityInput
+from microsoft_teams.common import experimental
 from typing_extensions import deprecated
 
 from .plugins.context_streamer import ContextStreamerProtocol, StreamPlacement
@@ -20,14 +21,27 @@ class ContextStreamer(ContextStreamerProtocol):
         self._create_stream = create_stream
         self._stream_created_handler: Optional[Callable[[StreamerProtocol], None]] = None
 
+    @experimental("ExperimentalTeamsThreading")
     def create(self, *, placement: StreamPlacement = "thread") -> StreamerProtocol:
-        """Create a separate caller-managed stream, defaulting to thread placement.
+        """Create a separate caller-managed stream without changing the default stream.
 
-        The stream is not automatically closed when the handler returns.
-        Its successful sends notify app outgoing listeners when created through an app context.
+        Placement defaults to ``thread`` and does not read the app's reply mode.
+        Created streams are not automatically closed when the handler returns.
+        Await the created stream's ``close()`` to finalize its response and surface close failures.
+        A started response that is not closed is left to the Teams service's streaming timeout.
+        Each stream retains its own callbacks; successful sends also notify app outgoing activity listeners.
+
+        Args:
+            placement: Where to place the created stream.
+
+        Returns:
+            An independent stream whose finalization is managed by the caller.
 
         Raises:
             ValueError: If the supplied placement is unsupported.
+
+        This API is in preview and may change in the future.
+        Diagnostic: ExperimentalTeamsThreading
         """
         if placement not in ("thread", "match_level"):
             raise ValueError(f"Unsupported stream placement: {placement}")

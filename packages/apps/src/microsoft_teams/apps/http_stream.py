@@ -246,11 +246,12 @@ class HttpStream(StreamerProtocol):
 
     async def close(self) -> Optional[SentActivity]:
         """
-        Finalize the current streamed message.
+        Finalize the current streamed response.
 
         HTTP 400 or 403 rejections, or a 409 PlanConflict response, stop further start attempts.
         Recognized streaming-timeout responses retain their existing recovery behavior.
-        For network errors or HTTP 404, 429, or 5xx, the next emit() or update() retries the buffered response.
+        For other failures, such as network errors or HTTP 404, 429, or 5xx responses, buffered content is kept.
+        The next emit() or update() retries the buffered response.
         If such a failure remains before a stream ID is assigned, close() makes one final start attempt.
         That attempt uses the configured retry policy.
         If that attempt fails, close() raises the latest error.
@@ -258,9 +259,8 @@ class HttpStream(StreamerProtocol):
         Subsequent closes neither resend nor raise that failure.
         The next emit() or update() starts a fresh response.
 
-        Closing is idempotent until the next emit or update. Emitting or
-        updating after close starts a new streamed message using the same
-        stream instance.
+        Closing is idempotent until the next emit or update.
+        Emitting or updating after close starts a new streamed response using the same stream instance.
 
         A Plan timeout or final Plan conflict raises once and retires the failed
         cycle. Further closes return None until the next emit or update.

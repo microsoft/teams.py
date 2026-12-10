@@ -34,6 +34,7 @@ class ContextStreamerProtocol(StreamerProtocol, Protocol):
         Placement defaults to ``thread`` and does not read the app's reply mode.
         Created streams are not automatically closed when the handler returns.
         Await the created stream's ``close()`` to finalize its response and surface close failures.
+        A started response that is not closed is left to the Teams service's streaming timeout.
         Each stream retains its own callbacks; successful sends also notify app outgoing activity listeners.
 
         Args:
