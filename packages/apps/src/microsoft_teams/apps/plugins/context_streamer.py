@@ -28,6 +28,11 @@ class ContextStreamerProtocol(StreamerProtocol, Protocol):
     Diagnostic: ExperimentalTeamsThreading
     """
 
+    @property
+    def timed_out(self) -> bool:
+        """Whether the default stream reached the Teams service's streaming timeout."""
+        ...
+
     def create(self, *, placement: StreamPlacement = "thread") -> StreamerProtocol:
         """Create a separate caller-managed stream without changing the default stream.
 

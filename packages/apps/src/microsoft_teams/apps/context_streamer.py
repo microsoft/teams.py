@@ -57,10 +57,17 @@ class ContextStreamer(ContextStreamerProtocol):
         self._stream_created_handler = handler
 
     @property
-    @deprecated("canceled is deprecated. Teams no longer supports stopping a stream.", category=None)
+    @deprecated("canceled is deprecated. Teams no longer supports stopping a stream.")
     def canceled(self) -> bool:
         """Read the transport's deprecated cancellation flag."""
-        return self._stream.canceled  # pyright: ignore[reportDeprecated]
+        fget = getattr(getattr(type(self._stream), "canceled", None), "fget", None)
+        inner = getattr(fget, "__wrapped__", None)
+        return inner(self._stream) if inner is not None else self._stream.canceled  # pyright: ignore[reportDeprecated]
+
+    @property
+    def timed_out(self) -> bool:
+        """Whether the default stream reached the Teams service's streaming timeout."""
+        return getattr(self._stream, "timed_out", False)
 
     @property
     def closed(self) -> bool:

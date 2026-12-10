@@ -4,6 +4,7 @@ Licensed under the MIT License.
 """
 
 import asyncio
+import inspect
 import warnings
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, call, patch
 
@@ -27,7 +28,7 @@ from microsoft_teams.common import ExperimentalWarning
 def test_construction_does_not_read_or_invoke_the_transport():
     transport = MagicMock(spec=StreamerProtocol)
     getters = []
-    for name in ("canceled", "closed", "count", "sequence"):
+    for name in ("canceled", "timed_out", "closed", "count", "sequence"):
         getter = PropertyMock(side_effect=AssertionError(f"Constructor read {name}"))
         setattr(type(transport), name, getter)
         getters.append(getter)
@@ -72,6 +73,18 @@ def test_operations_forward_original_payloads_formats_and_handlers():
     assert transport.emit.call_args_list[2].args[0] is typing
     assert transport.on_chunk.call_args.args[0] is on_chunk
     assert transport.on_close.call_args.args[0] is on_close
+
+
+@pytest.mark.parametrize("timed_out", [False, True, None], ids=["false", "true", "unsupported"])
+def test_timed_out_forwards_live_state_or_defaults_for_standalone_streams(timed_out):
+    transport = MagicMock(spec=StreamerProtocol)
+    if timed_out is not None:
+        transport.timed_out = timed_out
+    stream = ContextStreamer(transport, MagicMock())
+
+    assert stream.timed_out is (timed_out if timed_out is not None else False)
+    transport.timed_out = not timed_out
+    assert stream.timed_out is (not timed_out)
 
 
 @pytest.mark.asyncio
@@ -131,11 +144,20 @@ async def test_live_state_callbacks_and_clear_text_survive_close_and_reopen():
         assert stream.closed is transport.closed is True
         assert await stream.close() is result
         assert closes.empty()
+        frame = inspect.currentframe()
+        assert frame is not None
         with pytest.warns(DeprecationWarning, match="Teams no longer supports stopping a stream") as warnings:
+            expected_line = frame.f_lineno + 1
             assert stream.canceled is False
         assert len(warnings) == 1
+        assert warnings[0].filename == __file__
+        assert warnings[0].lineno == expected_line
 
-    for name in ("canceled", "closed", "count", "sequence"):
+    assert stream.timed_out is False
+    transport._timed_out = True
+    assert stream.timed_out is True
+
+    for name in ("canceled", "timed_out", "closed", "count", "sequence"):
         with pytest.raises(AttributeError):
             setattr(stream, name, 0)
     assert ContextStreamer.canceled.fget.__deprecated__ == HttpStream.canceled.fget.__deprecated__
