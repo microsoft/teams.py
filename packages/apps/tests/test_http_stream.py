@@ -529,6 +529,33 @@ class TestHttpStream:
         assert attempts == 10
 
     @pytest.mark.asyncio
+    async def test_close_recovery_preserves_errors_after_assigning_a_stream_id(self, http_stream):
+        initial = OSError("Startup unavailable")
+        latest = OSError("Content send failed")
+
+        async def send(conversation_id, activity):
+            if create.await_count <= 8:
+                raise initial
+            if create.await_count == 9 or isinstance(activity, MessageActivityInput):
+                return SentActivity(id="recovered", activity_params=activity)
+            raise latest
+
+        create = AsyncMock(side_effect=send)
+        http_stream._client.conversations.create_activity = create
+        with patch("microsoft_teams.apps.utils.retry.asyncio.sleep", new_callable=AsyncMock):
+            http_stream.update("Thinking")
+            http_stream.emit("Answer")
+            await http_stream._pending
+            with pytest.raises(OSError) as caught:
+                await asyncio.wait_for(http_stream.close(), timeout=1)
+
+        assert caught.value is latest
+        assert create.await_count == 17
+        assert http_stream._id == "recovered"
+        assert http_stream._first_request_failure is None
+        assert not http_stream._retired
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("recover", ["emit", "close"])
     async def test_recognized_timeout_during_start_recovery_clears_the_previous_error(self, http_stream, recover):
         timeout = HTTPStatusError(
@@ -1415,6 +1442,58 @@ class TestHttpStreamReplyChain:
     @pytest.fixture
     def reply_chain(self):
         return StreamReplyChain(chat_or_channel_id="chat-id", reply_chain_id="root-1")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("start", ["emit", "update"])
+    async def test_close_deadline_bounds_a_never_settling_recovery_request(self, ref, start, caplog):
+        requests = []
+        recovery_started = asyncio.Event()
+        recovery_cancelled = asyncio.Event()
+        never = asyncio.Event()
+
+        async def handle(request):
+            requests.append(json.loads(request.content))
+            if len(requests) <= 8:
+                return Response(503)
+            recovery_started.set()
+            try:
+                await never.wait()
+            except asyncio.CancelledError:
+                recovery_cancelled.set()
+                raise
+            return Response(201, json={"id": "unreachable"})
+
+        async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle), timeout=None) as http:
+            stream = HttpStream(
+                ApiClient(ref.service_url, Client(_http=http)), ref, StreamOptions(StreamReplyChain("chat/id", "100"))
+            )
+            with patch("microsoft_teams.apps.utils.retry.asyncio.sleep", new_callable=AsyncMock):
+                getattr(stream, start)("Pending response")
+                await stream._pending
+                initial = stream._first_request_failure
+                assert isinstance(initial, HTTPStatusError)
+                stream._total_wait_timeout = 0.01
+                closing = asyncio.create_task(stream.close())
+                try:
+                    await asyncio.wait_for(recovery_started.wait(), timeout=1)
+                    done, _ = await asyncio.wait({closing}, timeout=0.25)
+                    assert closing in done, "Close deadline must bound the never-settling recovery request"
+                    assert closing.result() is None
+                    assert stream._pending is not None and not stream._pending.done()
+                    assert stream._lock.locked()
+                    assert stream._id is None and not stream._retired
+                    assert stream._first_request_failure is initial
+                    assert not recovery_cancelled.is_set()
+                    assert len(requests) == 9
+                    assert requests[-1]["text"] == "Pending response"
+                    assert sum("Timeout while waiting" in record.message for record in caplog.records) == 1
+                finally:
+                    tasks = [closing]
+                    if stream._pending is not None:
+                        tasks.append(stream._pending)
+                    for task in tasks:
+                        task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("conversation_type", ["personal", "groupChat"])

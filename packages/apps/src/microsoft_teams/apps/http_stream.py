@@ -283,10 +283,12 @@ class HttpStream(StreamerProtocol):
         if self._retired or not result:
             return None
         if self._first_request_failure is not None and not self._has_terminal_start_failure():
-            await self._flush(retry_start=True)
+            pending = asyncio.create_task(self._flush(retry_start=True))
+            self._pending = pending
             result = await self._wait_for_id_and_queue()
             if self._retired or not result:
                 return None
+            await pending
         if self._first_request_failure is not None:
             error = self._first_request_failure
             self._reset_current_stream()
