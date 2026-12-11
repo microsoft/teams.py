@@ -327,13 +327,16 @@ class ActivityContext(Generic[T]):
     def plan(self) -> Plan:
         """Create or reference the existing Plan for the incoming activity.
 
-        In a chat thread, a standalone ``complete()`` is posted to the reply chain, as ``ctx.send`` does.
-        Typing updates, completions in a channel, and prompts outside a thread use the conversation.
+        In a chat, a standalone ``complete()`` is posted to the reply chain:
+        it stays in an existing thread, or starts one under a top-level message.
+        Typing updates, completions in a channel, and targeted prompts use the conversation.
+        To keep the completion at the top level, construct the Plan with the conversation ID and prompt ID
+        and no reply chain.
 
         Diagnostic: ExperimentalTeamsPlan
         """
         if self._plan is None:
-            placement = self._get_inbound_reply_chain_placement()
+            placement = self._get_inbound_reply_chain_placement(use_origin_as_root=True)
             self._plan = Plan(
                 conversation_id=self.conversation_ref.conversation.id,
                 reply_to_id=self.activity.id,

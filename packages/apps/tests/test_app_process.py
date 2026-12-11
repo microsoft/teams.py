@@ -1065,14 +1065,14 @@ class TestActivityProcessor:
         assert final["attachments"][0]["contentType"] == "application/vnd.microsoft.card.adaptive"
         assert {"type": "planInfo", "planType": "complete"} in final["entities"]
         standalone = [(route, payload) for _, route, payload in requests if payload["text"] == "Standalone plan"]
-        assert standalone[0][0] == "/v3/conversations/conv-789/activities"
+        assert standalone[0][0] == "/v3/conversations/chat-id/replyChains/100"
         assert all(item.conversation_ref.activity_id == "100" for item in notifications)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("conversation_type", ["personal", "groupChat"])
     @pytest.mark.parametrize("reply_mode", ["combined", "quote", "thread"])
     @pytest.mark.parametrize("start", ["emit", "update"])
-    async def test_default_threads_while_explicit_opt_out_and_standalone_plan_keep_the_inbound_level(
+    async def test_default_and_standalone_plan_completion_thread_while_explicit_opt_out_keeps_the_inbound_level(
         self, stream_turn, conversation_type, reply_mode, start
     ):
         started = asyncio.Event()
@@ -1121,7 +1121,7 @@ class TestActivityProcessor:
         assert matching[-1][1]["id"] != final["id"]
         standalone = [(route, payload) for _, route, payload in requests if payload["text"] == "Standalone plan"]
         assert len(standalone) == 1
-        assert standalone[0][0] == "/v3/conversations/conv-789/activities"
+        assert standalone[0][0] == "/v3/conversations/chat-id/replyChains/100"
         assert plugin.on_activity_sent.await_count == len(requests)
 
     @pytest.mark.asyncio

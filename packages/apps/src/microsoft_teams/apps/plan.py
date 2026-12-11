@@ -53,8 +53,8 @@ class PlanOptions(TypedDict):
     of the conversation and prompt binding.
 
     ``reply_chain`` is the reply chain (thread) of a chat that ``complete`` posts to, as ``ctx.send`` does.
-    Omit it when ``conversation_id`` already identifies the thread, as in a channel, or when the prompt is not
-    inside a thread. Typing updates (start, update, stop, error) are sent to the conversation, as ``ctx.send``
+    Omit it in a channel, where ``conversation_id`` already identifies the thread, or to post the completion at the
+    top level. Typing updates (start, update, stop, error) are sent to the conversation, as ``ctx.send``
     does for typing activities.
 
     ``api_client`` is runtime-only and intentionally excluded from model serialization.

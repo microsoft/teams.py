@@ -1950,7 +1950,7 @@ class TestActivityContextReplyAtTopLevelInAChat:
         assert ctx.api.conversations.create_activity.call_args.args[1].type == "typing"
 
     @pytest.mark.asyncio
-    async def test_send_quote_and_standalone_plan_stay_at_level_while_the_default_stream_threads(self) -> None:
+    async def test_send_and_quote_stay_at_level_while_the_default_stream_threads(self) -> None:
         ctx, conversation_id, _ = self._context("groupChat", type_="message", activity_id="100")
         ctx.api.from_service_url.return_value = ctx.api
         ctx.api.conversations.create_activity = AsyncMock(
@@ -1959,16 +1959,36 @@ class TestActivityContextReplyAtTopLevelInAChat:
 
         await ctx.send("hi")
         await ctx.quote("100", "hi")
-        await ctx.plan().complete("Done")
         with patch("microsoft_teams.apps.routing.activity_context.HttpStream") as http_stream:
             _ = ctx.stream
 
         ctx.api.conversations._create_reply_chain_activity.assert_not_called()
         calls = ctx.api.conversations.create_activity.call_args_list
-        assert [call.args[0] for call in calls] == [conversation_id] * 3
+        assert [call.args[0] for call in calls] == [conversation_id] * 2
         http_stream.assert_called_once_with(
             ctx.api, ctx.conversation_ref, StreamOptions(StreamReplyChain(conversation_id, "100"))
         )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("targeted", [False, True])
+    async def test_standalone_plan_completion_threads_while_plan_updates_stay_at_level(self, targeted: bool) -> None:
+        ctx, conversation_id, chat_id = self._context("groupChat", type_="message", activity_id="100")
+        if targeted:
+            ctx.activity.recipient.is_targeted = True
+        ctx.api.from_service_url.return_value = ctx.api
+        sent = AsyncMock(side_effect=lambda *args: SentActivity(id="sent", activity_params=args[-1]))
+        ctx.api.conversations.create_activity = sent
+        ctx.api.conversations._create_reply_chain_activity = sent
+
+        await ctx.plan().start([])
+        await ctx.plan().complete("Done")
+
+        routes = [call.args[:-1] for call in sent.call_args_list]
+        if targeted:
+            assert routes == [(conversation_id,), (conversation_id,)]
+        else:
+            assert routes == [(conversation_id,), (chat_id, "100")]
+        assert sent.call_args.args[-1].text == "Done"
 
     @pytest.mark.asyncio
     async def test_does_not_start_a_thread_for_send_when_the_app_reply_mode_is_thread(self) -> None:
