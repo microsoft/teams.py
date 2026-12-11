@@ -95,7 +95,14 @@ class ContextStreamer(ContextStreamerProtocol):
         self._stream.emit(activity)
 
     def update(self, text: str, text_format: Optional[TextFormat] = None) -> None:
-        """Send a status update through the transport with the supplied text format."""
+        """
+        Send informative updates before emitting (ex. "Thinking...").
+
+        Args:
+            text: The status text to send.
+            text_format: Format of ``text`` (ex. ``'extendedmarkdown'``). Omit or pass
+                ``None`` to use the Teams default (``'markdown'``).
+        """
         self._stream.update(text, text_format)
 
     def clear_text(self) -> None:

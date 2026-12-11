@@ -225,7 +225,7 @@ class HttpStream(StreamerProtocol):
 
     def update(self, text: str, text_format: Optional[TextFormat] = None) -> None:
         """
-        Send status updates before emitting (ex. "Thinking...").
+        Send informative updates before emitting (ex. "Thinking...").
 
         Args:
             text: The status text to send.
