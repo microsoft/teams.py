@@ -28,7 +28,14 @@ class AppTokenProvider(
         scope: str | None = None,
         tenant_id: str | None = None,
     ) -> TokenProtocol | None:
-        """Acquire an app-only token."""
+        """
+        Acquire an app-only token, defaulting to the Bot Framework scope.
+
+        Without a `tenant_id` or configured tenant, the Bot Framework scope falls back to the cloud's login tenant
+        and the Graph scope to "common"; any other scope raises `ValueError`, except with managed identity
+        credentials, which do not use a tenant. The defaults apply only when `scope` equals the cloud's Bot
+        Framework or Graph scope string exactly. Without credentials this returns None.
+        """
         return await self._token_manager.get_app_token(scope or self._cloud.bot_scope, tenant_id)
 
     async def get_agentic_user_token(
