@@ -329,7 +329,7 @@ class ActivityContext(Generic[T]):
 
         In a chat, a standalone ``complete()`` is posted to the reply chain:
         it stays in an existing thread, or starts one under a top-level message.
-        Typing updates, completions in a channel, and targeted prompts use the conversation.
+        Typing updates and completions in a channel use the conversation. Plans aren't supported for targeted prompts.
         To keep the completion at the top level, construct the Plan with the conversation ID and prompt ID
         and no reply chain.
 
