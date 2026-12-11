@@ -215,6 +215,7 @@ class AppOptions(TypedDict, total=False):
     See ``ReplyMode``.
     A `reply_mode` passed to a single `reply` call overrides this setting.
     `quote` quotes the inbound message and matches the reply to the level of that message.
+    Streams don't read this setting; choose a stream's placement with ``ctx.stream.create(placement=...)``.
     Defaults to 'combined'.
 
     This API is in preview and may change in the future.

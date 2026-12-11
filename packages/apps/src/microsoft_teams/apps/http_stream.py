@@ -36,6 +36,14 @@ from .utils import RetryOptions, retry
 logger = logging.getLogger(__name__)
 
 
+class _CycleEndedError(Exception):
+    """Ends the retry loop at once when a request's stream cycle ends; carries the last real failure."""
+
+    def __init__(self, failure: Exception) -> None:
+        super().__init__("stream cycle ended")
+        self.failure = failure
+
+
 class StreamReplyChain(NamedTuple):
     """Where stream requests are sent in a reply chain (thread).
 
@@ -394,20 +402,25 @@ class HttpStream(StreamerProtocol):
 
         async def attempt() -> SentActivity:
             nonlocal failure
-            # Once the request's cycle is retired or finished, later attempts send nothing and raise the last failure.
+            # Once the request's cycle is retired or finished, stop retrying and raise the last failure.
             if failure is not None and cycle != self._cycle_id:
-                raise failure
+                raise _CycleEndedError(failure)
             try:
                 return await self._send(activity, cycle=cycle)
             except Exception as error:
                 failure = error
+                if cycle != self._cycle_id:
+                    raise _CycleEndedError(error) from error
                 raise
 
-        return await retry(
-            attempt,
-            options=options or RetryOptions(),
-            non_retryable=(TerminalStreamError, PlanConflictStreamError),
-        )
+        try:
+            return await retry(
+                attempt,
+                options=options or RetryOptions(),
+                non_retryable=(TerminalStreamError, PlanConflictStreamError, _CycleEndedError),
+            )
+        except _CycleEndedError as ended:
+            raise ended.failure from ended.failure.__cause__
 
     async def _send_final(self, *, cycle: int) -> SentActivity:
         """Finalize the buffered stream content as a plain message update.

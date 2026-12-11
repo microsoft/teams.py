@@ -6,6 +6,7 @@ Licensed under the MIT License.
 
 import asyncio
 import json
+import logging
 import warnings
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -669,7 +670,7 @@ class TestHttpStream:
 
     @pytest.mark.asyncio
     async def test_start_attempt_in_flight_at_the_close_deadline_is_not_retried_after_it_fails(
-        self, http_stream, mock_api_client, cleanup_stream_tasks
+        self, http_stream, mock_api_client, cleanup_stream_tasks, caplog
     ):
         outage = OSError("Unavailable")
         failed = asyncio.Event()
@@ -688,7 +689,7 @@ class TestHttpStream:
 
         create = AsyncMock(side_effect=send)
         mock_api_client.conversations.create_activity = create
-        with patch("microsoft_teams.apps.utils.retry.asyncio.sleep", new_callable=AsyncMock):
+        with patch("microsoft_teams.apps.utils.retry.asyncio.sleep", new_callable=AsyncMock) as backoff:
             http_stream.emit("Answer")
             await asyncio.wait_for(failed.wait(), timeout=1)
             closing = asyncio.create_task(http_stream.close())
@@ -697,10 +698,16 @@ class TestHttpStream:
                 await asyncio.wait_for(closing, timeout=1)
             assert caught.value is outage
             assert create.await_count == 9
+            sleeps = backoff.await_count
 
-            release.set()
-            await pause(0.05)
+            with caplog.at_level(logging.ERROR):
+                release.set()
+                await pause(0.05)
+            assert backoff.await_count == sleeps, "A retired cycle's failed attempt must not wait out its backoff"
         assert create.await_count == 9, "A retired cycle's failed attempt must not start more requests"
+        retired = "Stream flush failed after its cycle retired"
+        stale = [record for record in caplog.records if record.getMessage() == retired]
+        assert stale and stale[-1].exc_info is not None and stale[-1].exc_info[1] is outage
 
     @pytest.mark.asyncio
     async def test_close_uses_one_deadline_across_both_start_attempts(
