@@ -11,6 +11,7 @@ import httpx2
 import jwt
 import pytest
 from microsoft_agents.activity import Activity, ActivityTypes
+from microsoft_teams.api import UnrecognizedActivity
 from microsoft_teams.api.auth.caller import CallerIds
 from microsoft_teams.apps import ActivityContext
 from microsoft_teams.m365extensions import is_teams_channel, use_teams_sdk
@@ -217,6 +218,20 @@ class TestTeamsMiddlewareRouting:
         logic.assert_awaited_once()
         app.initialize.assert_awaited_once()
         app.activity_processor.process_activity.assert_not_called()
+
+    async def test_unrecognized_activity_is_translated_and_routed(self):
+        app = _fake_app(has_route=True, plugins=["p"])
+        logic = AsyncMock()
+        activity = _teams_activity()
+        activity.type = "endOfConversation"
+
+        await TeamsMiddleware(app).on_turn(_FakeContext(activity), logic)
+
+        # An activity type teams.py has no model for is routed as an UnrecognizedActivity instead of raising.
+        routed = app.router.select_handlers.call_args.args[0]
+        assert isinstance(routed, UnrecognizedActivity)
+        assert routed.type == "endOfConversation"
+        app.activity_processor.process_activity.assert_awaited_once()
 
     async def test_matching_route_is_handled_by_teams_and_short_circuits(self):
         app = _fake_app(has_route=True, plugins=["p"])

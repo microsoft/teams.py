@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional
 from microsoft_teams.api import (
     Account,
     ActivityBase,
-    ActivityTypeAdapter,
     ApiClient,
     ApiClientSettings,
     ConversationReference,
@@ -18,6 +17,7 @@ from microsoft_teams.api import (
     SentActivity,
     TokenProtocol,
     is_invoke_response,
+    validate_inbound_activity,
 )
 from microsoft_teams.api.activities import Activity as ValidatedActivity
 from microsoft_teams.api.activities.invoke_activity import InvokeActivity as InvokeActivityBase
@@ -288,7 +288,9 @@ class ActivityProcessor:
 
     async def process_activity(self, plugins: List[PluginBase], event: ActivityEvent) -> InvokeResponse[Any]:
         activity_dict = event.body.model_dump(by_alias=True, exclude_none=True)
-        activity = ActivityTypeAdapter.validate_python(activity_dict)
+        # An UnrecognizedActivity reaches only on_activity and middleware. Handler, plugin and event contracts are
+        # still typed with the Activity union, so it is passed on as that type.
+        activity = cast(ValidatedActivity, validate_inbound_activity(activity_dict))
         options = self.agent365_baggage_options
         if _is_agent365_baggage_options(options):
             with agent365_baggage(
