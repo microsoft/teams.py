@@ -17,7 +17,7 @@ Each step includes a description that changes as it progresses through the demo.
 
 The delays stand in for longer-running work.
 
-When using a plan, start the plan first and skip informative updates. For streaming, emit the completion message last on a stream targeting the same conversation, then close it:
+When using a plan with streaming, start the plan first and skip informative updates. For streaming, emit the completion message last on a stream targeting the same conversation, then close it:
 
 ```python
 ctx.stream.emit(plan.completion())
