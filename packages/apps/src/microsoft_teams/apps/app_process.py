@@ -51,6 +51,7 @@ from .files_credential import (
 from .oauth_flow import OAuthFlowRegistry
 from .plan import Plan
 from .plugins import PluginActivityEvent, PluginBase
+from .plugins.streamer import StreamerProtocol
 from .routing.activity_context import ActivityContext, ReplyMode
 from .routing.router import ActivityHandler, ActivityRouter
 from .state import TurnStateLoader
@@ -276,8 +277,12 @@ class ActivityProcessor:
                     plugins=plugins,
                 )
 
-        activityCtx.stream.on_chunk(handle_chunk)
-        activityCtx.stream.on_close(handle_close)
+        def subscribe_to_stream(stream: StreamerProtocol) -> None:
+            stream.on_chunk(handle_chunk)
+            stream.on_close(handle_close)
+
+        subscribe_to_stream(activityCtx.stream)
+        activityCtx._on_stream_created(subscribe_to_stream)  # pyright: ignore[reportPrivateUsage]
 
         return activityCtx
 
