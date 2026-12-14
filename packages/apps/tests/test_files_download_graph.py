@@ -488,6 +488,18 @@ class TestRedirects:
         assert rec.auth_of(1) is None
 
     @pytest.mark.asyncio
+    async def test_keeps_the_prefer_header_on_the_hop_to_the_storage_host(self):
+        rec = _RedirectRecorder("https://contoso.sharepoint.com/blob/1")
+
+        async with open_file_stream(
+            _target(content_url=CONTENT_URL), client=rec.client(), credential=_credential("agentic_user", AGENTIC_JWT)
+        ):
+            pass
+
+        assert len(rec.calls) == 2
+        assert rec.calls[1].headers.get_list("prefer") == ["redeemSharingLink, useGraphUrl"]
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "label,location",
         [
@@ -618,6 +630,7 @@ class TestAgenticUsersTurn:
         assert len(rec.calls) == 1
         assert f"/shares/{encode_sharing_url(CONTENT_URL)}/driveItem/content" in str(rec.calls[0].url)
         assert AGENTIC_JWT in str(rec.auth_of(0))
+        assert rec.calls[0].headers.get_list("prefer") == ["redeemSharingLink, useGraphUrl"]
         sharepoint_token.assert_not_called()
 
     @pytest.mark.asyncio
@@ -660,6 +673,7 @@ class TestBotTurnWithADownloadUrl:
         assert len(rec.calls) == 1
         assert str(rec.calls[0].url) == DOWNLOAD_URL
         assert rec.auth_of(0) == f"Bearer {SHAREPOINT_TOKEN}"
+        assert rec.calls[0].headers.get_list("prefer") == []
         sharepoint_token.assert_awaited_once()
 
 

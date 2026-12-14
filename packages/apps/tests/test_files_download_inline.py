@@ -108,6 +108,7 @@ async def test_reads_the_content_url_with_the_bot_api_token_in_a_scope_the_file_
 
     assert [str(call.url) for call in recorder.calls] == [CONTENT_URL]
     assert recorder.auth_of(0) == "Bearer bot-api-token"
+    assert recorder.calls[0].headers.get_list("prefer") == []
 
 
 @pytest.mark.asyncio
