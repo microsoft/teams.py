@@ -6,6 +6,7 @@ Licensed under the MIT License.
 # pyright: basic
 
 import json
+import logging
 from typing import List, Optional
 
 import httpx2
@@ -476,3 +477,16 @@ async def test_keeps_the_bot_api_token_on_a_redirect_that_stays_on_the_original_
 
     assert len(recorder.calls) == 2
     assert recorder.auth_of(1) == recorder.auth_of(0)
+
+
+@pytest.mark.asyncio
+async def test_drops_the_httpx2_record_of_the_inline_image_read(caplog: pytest.LogCaptureFixture):
+    caplog.set_level(logging.DEBUG, logger="httpx2")
+    recorder = _Recorder(body=PNG)
+
+    await recorder.client.get("https://example.com/other")
+    await _inline_file(recorder).download()
+
+    logged = "\n".join(f"{r.getMessage()} {r.args!r}" for r in caplog.records if r.name == "httpx2")
+    assert "https://example.com/other" in logged
+    assert "attachments/a1" not in logged

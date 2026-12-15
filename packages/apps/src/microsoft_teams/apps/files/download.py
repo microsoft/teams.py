@@ -9,8 +9,10 @@ import binascii
 import json
 import logging
 import re
+import weakref
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Literal, Optional, Union, assert_never, cast
 from urllib.parse import parse_qsl, urlsplit
@@ -96,6 +98,36 @@ _JSON_CONTENT_TYPE = re.compile(r"[/+]json\b", re.IGNORECASE)
 # Redeeming adds the agentic user to the file's access list.
 # Graph ignores either value where it does not apply.
 _AGENTIC_USER_GRAPH_PREFER = "redeemSharingLink, useGraphUrl"
+
+# A weak reference to the task sending a file request and its redirects, while it sends.
+_sending_file_request: ContextVar[Optional["weakref.ref[asyncio.Task[Any]]"]] = ContextVar(
+    "_sending_file_request", default=None
+)
+
+
+class _FileRequestLogFilter(logging.Filter):
+    """
+    Drops the records the `httpx2`, `httpcore2.http11` and `httpcore2.http2` loggers write in the task sending a file
+    request, while it sends.
+    Records from other tasks, including tasks and threads started during the send, pass through.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        sender = _sending_file_request.get()
+        if sender is None:
+            return True
+        try:
+            task = sender()
+            return task is None or task is not asyncio.current_task()
+        except RuntimeError:
+            # A thread with no running event loop, such as one started with `asyncio.to_thread`.
+            return True
+
+
+# A logger's filter sees only the records that logger creates, so each of these loggers gets one.
+_FILE_REQUEST_LOG_FILTER = _FileRequestLogFilter()
+for _logger_name in ("httpx2", "httpcore2.http11", "httpcore2.http2"):
+    logging.getLogger(_logger_name).addFilter(_FILE_REQUEST_LOG_FILTER)
 
 
 @dataclass
@@ -417,30 +449,39 @@ async def _send_following_https_redirects(http: httpx2.AsyncClient, request: htt
 
     httpx2 applies `max_redirects` only when it follows redirects itself, so the ceiling is read off the client
     here. A caller who sets their own limit keeps it.
-    """
-    response = await http.send(request, stream=True, follow_redirects=False)
 
-    for _ in range(http.max_redirects):
+    While it runs, the records the `httpx2`, `httpcore2.http11` and `httpcore2.http2` loggers write in this task are
+    dropped.
+    See `_FileRequestLogFilter`.
+    """
+    task = asyncio.current_task()
+    token = _sending_file_request.set(weakref.ref(task) if task else None)
+    try:
+        response = await http.send(request, stream=True, follow_redirects=False)
+
+        for _ in range(http.max_redirects):
+            if not response.is_redirect or response.next_request is None:
+                return response
+
+            next_request = response.next_request
+            if next_request.url.scheme != "https":
+                await response.aclose()
+                raise RuntimeError(
+                    "cannot download file: a redirect destination must use https, got "
+                    f"'{next_request.url.scheme}://{next_request.url.host}'. "
+                    "The file's bytes would cross that hop in the clear."
+                )
+
+            await response.aclose()
+            response = await http.send(next_request, stream=True, follow_redirects=False)
+
         if not response.is_redirect or response.next_request is None:
             return response
 
-        next_request = response.next_request
-        if next_request.url.scheme != "https":
-            await response.aclose()
-            raise RuntimeError(
-                "cannot download file: a redirect destination must use https, got "
-                f"'{next_request.url.scheme}://{next_request.url.host}'. "
-                "The file's bytes would cross that hop in the clear."
-            )
-
         await response.aclose()
-        response = await http.send(next_request, stream=True, follow_redirects=False)
-
-    if not response.is_redirect or response.next_request is None:
-        return response
-
-    await response.aclose()
-    raise RuntimeError("cannot download file: too many redirects")
+        raise RuntimeError("cannot download file: too many redirects")
+    finally:
+        _sending_file_request.reset(token)
 
 
 @asynccontextmanager

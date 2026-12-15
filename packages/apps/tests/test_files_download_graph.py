@@ -5,9 +5,13 @@ Licensed under the MIT License.
 
 # pyright: basic
 
+import asyncio
 import base64
+import gc
 import json
+import logging
 import time
+import weakref
 from typing import List, Optional
 from unittest.mock import AsyncMock
 
@@ -823,3 +827,229 @@ class TestRedirectSafety:
             chunks = [chunk async for chunk in opened.chunks]
 
         assert b"".join(chunks) == b"bytes"
+
+
+HOP_URL = "https://contoso-my.sharepoint.com/_layouts/15/download.aspx?tempauth=hop-marker"
+OTHER_URL = "https://example.com/other"
+
+
+def _route_with_a_graph_hop(request: httpx2.Request) -> httpx2.Response:
+    """Graph answers with a 302 to `HOP_URL`; every other host answers with bytes."""
+    if request.url.host == "graph.microsoft.com":
+        return httpx2.Response(302, headers={"location": HOP_URL})
+    return httpx2.Response(200, content=b"bytes")
+
+
+@pytest.fixture
+def http_logs(caplog: pytest.LogCaptureFixture) -> pytest.LogCaptureFixture:
+    # Set on the loggers themselves: the SDK's `Client` sets the `httpx2` level, so the root level alone can leave
+    # these records uncaptured.
+    for name in ("httpx2", "httpcore2"):
+        caplog.set_level(logging.DEBUG, logger=name)
+    return caplog
+
+
+def _http_log_text(caplog: pytest.LogCaptureFixture) -> str:
+    records = [r for r in caplog.records if r.name == "httpx2" or r.name.startswith("httpcore2")]
+    return "\n".join(f"{r.getMessage()} {r.args!r}" for r in records)
+
+
+class TestFileRequestLogs:
+    @pytest.mark.asyncio
+    async def test_drops_the_agentic_user_reads_records_including_its_redirect(self, http_logs):
+        client = httpx2.AsyncClient(transport=httpx2.MockTransport(_route_with_a_graph_hop))
+
+        await client.get(OTHER_URL)
+        async with open_file_stream(
+            _target(content_url=CONTENT_URL), client=client, credential=_credential("agentic_user", AGENTIC_JWT)
+        ):
+            pass
+
+        logged = _http_log_text(http_logs)
+        assert OTHER_URL in logged
+        assert "graph.microsoft.com" not in logged
+        assert encode_sharing_url(CONTENT_URL) not in logged
+        assert "hop-marker" not in logged
+
+    @pytest.mark.asyncio
+    async def test_drops_the_records_of_a_download_url_read(self, http_logs):
+        client = httpx2.AsyncClient(transport=httpx2.MockTransport(_route_with_a_graph_hop))
+
+        await client.get(OTHER_URL)
+        async with open_file_stream(_target(download_url=DOWNLOAD_URL), client=client, credential=_credential()):
+            pass
+
+        logged = _http_log_text(http_logs)
+        assert OTHER_URL in logged
+        assert "download.aspx" not in logged
+
+    @pytest.mark.asyncio
+    async def test_keeps_logging_requests_made_before_during_and_after_a_file_read(self, http_logs):
+        client = httpx2.AsyncClient(transport=httpx2.MockTransport(_route_with_a_graph_hop))
+
+        await client.get("https://example.com/before")
+        async with open_file_stream(
+            _target(content_url=CONTENT_URL), client=client, credential=_credential("agentic_user", AGENTIC_JWT)
+        ):
+            await client.get("https://example.com/inside")
+        await client.get("https://example.com/after")
+
+        logged = _http_log_text(http_logs)
+        for path in ("/before", "/inside", "/after"):
+            assert f"https://example.com{path}" in logged
+
+    @pytest.mark.asyncio
+    async def test_keeps_logging_a_request_another_task_makes_while_a_file_request_is_in_flight(self, http_logs):
+        arrived = asyncio.Event()
+        release = asyncio.Event()
+
+        async def route(request: httpx2.Request) -> httpx2.Response:
+            if request.url.host == "graph.microsoft.com":
+                arrived.set()
+                await release.wait()
+            return httpx2.Response(200, content=b"bytes")
+
+        client = httpx2.AsyncClient(transport=httpx2.MockTransport(route))
+
+        async def read() -> None:
+            async with open_file_stream(
+                _target(content_url=CONTENT_URL), client=client, credential=_credential("agentic_user", AGENTIC_JWT)
+            ):
+                pass
+
+        reading = asyncio.create_task(read())
+        await arrived.wait()
+        await client.get(OTHER_URL)
+        release.set()
+        await reading
+
+        logged = _http_log_text(http_logs)
+        assert OTHER_URL in logged
+        assert "graph.microsoft.com" not in logged
+
+    @pytest.mark.asyncio
+    async def test_drops_the_httpcore2_records_that_carry_a_redirects_location(self, http_logs):
+        # MockTransport bypasses httpcore2, so this one sends real requests to a local server.
+        async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            head = await reader.readuntil(b"\r\n\r\n")
+            marker = b"core-marker" if b"/driveItem/" in head else b"control-marker"
+            writer.write(
+                b"HTTP/1.1 302 Found\r\nLocation: https://127.0.0.1:1/hop?tempauth="
+                + marker
+                + b"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            await writer.drain()
+            writer.close()
+
+        server = await asyncio.start_server(serve, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        credential = GraphCredential(
+            actor="agentic_user", token=_resolve_to(AGENTIC_JWT), base_url_root=f"http://127.0.0.1:{port}"
+        )
+
+        try:
+            async with httpx2.AsyncClient() as client:
+                await client.get(f"http://127.0.0.1:{port}/other")
+                with pytest.raises(httpx2.ConnectError):
+                    async with open_file_stream(_target(content_url=CONTENT_URL), client=client, credential=credential):
+                        pass
+                await client.get(f"http://127.0.0.1:{port}/after")
+        finally:
+            server.close()
+            await server.wait_closed()
+
+        core_records = [r for r in http_logs.records if r.name.startswith("httpcore2.http")]
+        assert any("control-marker" in r.getMessage() for r in core_records)
+        logged = _http_log_text(http_logs)
+        assert f"http://127.0.0.1:{port}/after" in logged
+        assert "core-marker" not in logged
+        assert encode_sharing_url(CONTENT_URL) not in logged
+
+    @pytest.mark.asyncio
+    async def test_keeps_logging_tasks_and_threads_an_interceptor_starts_during_a_file_request(self, http_logs):
+        client = httpx2.AsyncClient(transport=httpx2.MockTransport(_route_with_a_graph_hop))
+        started: List["asyncio.Task[None]"] = []
+
+        async def later() -> None:
+            await client.get("https://example.com/from-a-task")
+
+        async def hook(request: httpx2.Request) -> None:
+            if request.url.host == "graph.microsoft.com":
+                started.append(asyncio.create_task(later()))
+                await asyncio.to_thread(logging.getLogger("httpx2").info, "from-a-thread")
+
+        client.event_hooks["request"] = [hook]
+
+        async with open_file_stream(
+            _target(content_url=CONTENT_URL), client=client, credential=_credential("agentic_user", AGENTIC_JWT)
+        ):
+            pass
+        await started[0]
+
+        logged = _http_log_text(http_logs)
+        assert "https://example.com/from-a-task" in logged
+        assert "from-a-thread" in logged
+        assert "graph.microsoft.com" not in logged
+
+    @pytest.mark.asyncio
+    async def test_drops_the_records_of_two_file_reads_in_flight_at_once(self, http_logs):
+        # The first read to start finishes first, while the second is still being sent.
+        second_arrived = asyncio.Event()
+        first_done = asyncio.Event()
+        arrivals: List[str] = []
+
+        async def route(request: httpx2.Request) -> httpx2.Response:
+            arrivals.append(str(request.url))
+            if len(arrivals) == 1:
+                await second_arrived.wait()
+            else:
+                second_arrived.set()
+                await first_done.wait()
+            return httpx2.Response(200, content=b"bytes")
+
+        client = httpx2.AsyncClient(transport=httpx2.MockTransport(route))
+
+        async def read(content_url: str, done: Optional[asyncio.Event] = None) -> None:
+            async with open_file_stream(
+                _target(content_url=content_url), client=client, credential=_credential("agentic_user", AGENTIC_JWT)
+            ):
+                pass
+            if done is not None:
+                done.set()
+
+        await asyncio.gather(read(CONTENT_URL, first_done), read(CONTENT_URL.replace("report", "other")))
+        await client.get(OTHER_URL)
+
+        logged = _http_log_text(http_logs)
+        assert OTHER_URL in logged
+        assert "graph.microsoft.com" not in logged
+
+    @pytest.mark.asyncio
+    async def test_releases_the_sending_task_while_a_task_started_during_its_send_still_runs(self):
+        client = httpx2.AsyncClient(transport=httpx2.MockTransport(_route_with_a_graph_hop))
+        release = asyncio.Event()
+        started: List["asyncio.Task[None]"] = []
+
+        async def worker() -> None:
+            await release.wait()
+
+        async def hook(request: httpx2.Request) -> None:
+            if not started:
+                started.append(asyncio.create_task(worker()))
+
+        client.event_hooks["request"] = [hook]
+
+        async def handler() -> None:
+            async with open_file_stream(_target(download_url=DOWNLOAD_URL), client=client, credential=_credential()):
+                pass
+
+        task = asyncio.create_task(handler())
+        await asyncio.wait({task})
+        sending = weakref.ref(task)
+        del task
+        gc.collect()
+
+        assert not started[0].done()
+        assert sending() is None
+        release.set()
+        await started[0]
