@@ -727,10 +727,19 @@ class TestSovereignHost:
         assert "graph.microsoft.com" not in str(rec.calls[0].url)
 
 
+LINK = "https://contoso-my.sharepoint.com/:b:/g/personal/a/EaBcDeF?e=xYz12"
+REDACTED_SOURCE_URL = "https://graph.microsoft.com/v1.0/shares/u!redacted/driveItem/content"
+SHAREPOINT_HOP = "https://contoso.sharepoint.com/personal/a/_layouts/15/download.aspx?UniqueId=1&tempauth=hop-marker"
+
+
+def _shares_url(sharing_url: str, root: str = "https://graph.microsoft.com") -> str:
+    return f"{root}/v1.0/shares/{encode_sharing_url(sharing_url)}/driveItem/content"
+
+
 class TestAgenticUsersTurn:
     """
-    An agentic user's turn reads a file as that user, through Graph via its `content_url`, and never requests the bot's
-    SharePoint token, even when given one.
+    An agentic user's turn reads a file as that user, through Graph by its sharing link or its `content_url`, and never
+    requests the bot's SharePoint token, even when given one.
     """
 
     @pytest.mark.asyncio
@@ -740,15 +749,15 @@ class TestAgenticUsersTurn:
         sharepoint_token = AsyncMock(return_value=SHAREPOINT_TOKEN)
 
         async with open_file_stream(
-            _target(scope=scope, download_url=DOWNLOAD_URL, content_url=CONTENT_URL),
+            _target(scope=scope, download_url=LINK, content_url=CONTENT_URL),
             client=rec.client,
             credential=_credential("agentic_user", AGENTIC_JWT),
             sharepoint_credential=SharePointCredential(token=sharepoint_token, conversation_tenant_id="tenant-1"),
         ) as opened:
-            assert opened.source_url != DOWNLOAD_URL
+            assert opened.source_url == REDACTED_SOURCE_URL
 
         assert len(rec.calls) == 1
-        assert f"/shares/{encode_sharing_url(CONTENT_URL)}/driveItem/content" in str(rec.calls[0].url)
+        assert str(rec.calls[0].url) == _shares_url(LINK)
         assert AGENTIC_JWT in str(rec.auth_of(0))
         assert rec.calls[0].headers.get_list("prefer") == ["redeemSharingLink, useGraphUrl"]
         sharepoint_token.assert_not_called()
@@ -1169,3 +1178,153 @@ class TestFileRequestLogs:
         assert sending() is None
         release.set()
         await started[0]
+
+
+class TestReadingTheSharingLink:
+    @pytest.mark.asyncio
+    async def test_reads_the_content_url_and_reports_its_address_when_there_is_no_link(self):
+        rec = _Recorder([200])
+
+        async with open_file_stream(
+            _target(content_url=CONTENT_URL), client=rec.client, credential=_credential("agentic_user", AGENTIC_JWT)
+        ) as opened:
+            assert opened.source_url == _shares_url(CONTENT_URL)
+
+        assert [str(call.url) for call in rec.calls] == [_shares_url(CONTENT_URL)]
+
+    @pytest.mark.asyncio
+    async def test_redacts_the_link_under_a_graph_root_with_a_trailing_slash(self):
+        rec = _Recorder([200])
+        credential = GraphCredential(
+            actor="agentic_user", token=_resolve_to(AGENTIC_JWT), base_url_root="https://graph.microsoft.us/"
+        )
+
+        async with open_file_stream(
+            _target(download_url=LINK, content_url=CONTENT_URL), client=rec.client, credential=credential
+        ) as opened:
+            assert opened.source_url == "https://graph.microsoft.us/v1.0/shares/u!redacted/driveItem/content"
+
+        assert str(rec.calls[0].url) == _shares_url(LINK, "https://graph.microsoft.us")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("download_url", [LINK, None], ids=["link", "content-url"])
+    async def test_says_the_redirect_was_refused_when_sharepoint_answers_401_after_graphs_redirect(
+        self, download_url: Optional[str]
+    ):
+        def respond(request: httpx2.Request) -> httpx2.Response:
+            if request.url.host == "graph.microsoft.com":
+                return httpx2.Response(302, headers={"location": SHAREPOINT_HOP})
+            return httpx2.Response(401, text="SharePoint said no.")
+
+        client = httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
+
+        with pytest.raises(FileAccessError) as err:
+            async with open_file_stream(
+                _target(download_url=download_url, content_url=CONTENT_URL),
+                client=client,
+                credential=_credential("agentic_user", AGENTIC_JWT),
+            ):
+                pass
+
+        assert (type(err.value), err.value.status, err.value.details) == (FileAccessError, 401, "SharePoint said no.")
+        assert str(err.value) == (
+            "cannot fetch file bytes through Graph: the redirect to SharePoint was refused for the agentic user. The "
+            "tenant may have turned off pre-authenticated download URLs (service said: SharePoint said no.)"
+        )
+        assert "hop-marker" not in str(err.value)
+        assert encode_sharing_url(LINK) not in str(err.value)
+
+    @pytest.mark.asyncio
+    async def test_keeps_the_403_wording_when_sharepoint_answers_403_after_graphs_redirect(self):
+        def respond(request: httpx2.Request) -> httpx2.Response:
+            if request.url.host == "graph.microsoft.com":
+                return httpx2.Response(302, headers={"location": SHAREPOINT_HOP})
+            return httpx2.Response(403, text="SharePoint said no.")
+
+        client = httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
+
+        with pytest.raises(FileAccessError) as err:
+            async with open_file_stream(
+                _target(download_url=LINK, content_url=CONTENT_URL),
+                client=client,
+                credential=_credential("agentic_user", AGENTIC_JWT),
+            ):
+                pass
+
+        assert err.value.status == 403
+        assert "redirect to SharePoint" not in str(err.value)
+
+    @pytest.mark.asyncio
+    async def test_keeps_the_permissions_wording_when_a_redirect_on_graphs_own_host_answers_401(self):
+        calls: List[httpx2.Request] = []
+
+        def respond(request: httpx2.Request) -> httpx2.Response:
+            calls.append(request)
+            if len(calls) == 1:
+                return httpx2.Response(302, headers={"location": "https://GRAPH.microsoft.com:443/v1.0/drives/d/i"})
+            return httpx2.Response(401, text="Graph said no.")
+
+        client = httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
+
+        with pytest.raises(FileAccessError) as err:
+            async with open_file_stream(
+                _target(download_url=LINK, content_url=CONTENT_URL),
+                client=client,
+                credential=_credential("agentic_user", AGENTIC_JWT),
+            ):
+                pass
+
+        assert len(calls) == 2
+        assert err.value.status == 401
+        assert "redirect to SharePoint" not in str(err.value)
+
+    @pytest.mark.asyncio
+    async def test_keeps_the_permissions_wording_when_graph_itself_answers_401(self):
+        rec = _Recorder([401])
+
+        with pytest.raises(FileAccessError) as err:
+            async with open_file_stream(
+                _target(download_url=LINK, content_url=CONTENT_URL),
+                client=rec.client,
+                credential=_credential("agentic_user", AGENTIC_JWT),
+            ):
+                pass
+
+        assert err.value.status == 401
+        assert "redirect to SharePoint" not in str(err.value)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("download_url", [LINK, None], ids=["link", "content-url"])
+    async def test_reads_the_file_after_graph_redirects_to_sharepoint(self, download_url: Optional[str]):
+        rec = _RedirectRecorder(SHAREPOINT_HOP)
+
+        async with open_file_stream(
+            _target(download_url=download_url, content_url=CONTENT_URL),
+            client=rec.client(),
+            credential=_credential("agentic_user", AGENTIC_JWT),
+        ) as opened:
+            body = b"".join([chunk async for chunk in opened.chunks])
+            source_url = opened.source_url
+
+        assert body == b"bytes"
+        assert len(rec.calls) == 2
+        assert rec.auth_of(1) is None
+        assert rec.calls[1].headers.get_list("prefer") == ["redeemSharingLink, useGraphUrl"]
+        assert source_url == (REDACTED_SOURCE_URL if download_url else _shares_url(CONTENT_URL))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("download_url", [LINK, None], ids=["link", "content-url"])
+    async def test_reads_the_file_when_graph_returns_the_bytes_directly(self, download_url: Optional[str]):
+        rec = _Recorder([200])
+
+        async with open_file_stream(
+            _target(download_url=download_url, content_url=CONTENT_URL),
+            client=rec.client,
+            credential=_credential("agentic_user", AGENTIC_JWT),
+        ) as opened:
+            body = b"".join([chunk async for chunk in opened.chunks])
+            source_url = opened.source_url
+
+        assert body == b"bytes"
+        assert len(rec.calls) == 1
+        assert source_url == (REDACTED_SOURCE_URL if download_url else _shares_url(CONTENT_URL))

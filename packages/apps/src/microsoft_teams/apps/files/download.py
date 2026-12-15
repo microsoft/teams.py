@@ -57,7 +57,7 @@ from .errors import (
     InlineImageAccessError,
     InlineImageTransformationError,
 )
-from .graph_share import build_drive_item_content_url
+from .graph_share import build_drive_item_content_url, encode_sharing_url
 from .types import AttachmentStyle
 
 logger = logging.getLogger(__name__)
@@ -91,6 +91,9 @@ _ERROR_BODY_TIMEOUT_SECONDS = 5.0
 
 # A JSON content type, including `+json` types and SharePoint's `application/json;odata=…`.
 _JSON_CONTENT_TYPE = re.compile(r"[/+]json\b", re.IGNORECASE)
+
+# Trims ASCII whitespace only: space, tab, line feed, vertical tab, form feed and carriage return.
+_ASCII_WHITESPACE = " \t\n\v\f\r"
 
 # The `Prefer` value sent on every Graph read on an agentic user's turn.
 # `redeemSharingLink` asks Graph to redeem a sharing link for the agentic user.
@@ -138,11 +141,16 @@ class FileFetchTarget:
     """Conversation scope."""
 
     download_url: Optional[str] = None
-    """Short-lived download URL (personal scope)."""
+    """
+    The attachment's download URL: on a bot's turn, a personal file's short-lived download URL; on an agentic user's
+    turn, the file's sharing link when it is one, read through Graph.
+    """
 
     content_url: Optional[str] = None
     """
-    Browsable URL to the item in OneDrive/SharePoint, used to read it through Graph on an agentic user's turn.
+    Browsable URL to the item in OneDrive/SharePoint.
+    Required on an agentic user's turn: it's read through Graph when there's no sharing link, and after a link read
+    that fails with 400, 403 or 404.
     """
 
     content_type: Optional[str] = None
@@ -159,6 +167,7 @@ class FileFetchTarget:
     """
     The tenant to acquire the SharePoint token for `download_url` in, from the attachment. When absent,
     `SharePointCredential.conversation_tenant_id` is used.
+    On an agentic user's turn, a card that names a tenant is a bot's file card.
     """
 
 
@@ -318,7 +327,11 @@ class OpenedFileStream:
     """The raw response body stream. Uncapped; the caller bounds it."""
 
     source_url: str
-    """The URL the bytes were actually fetched from."""
+    """
+    The URL the bytes were fetched from.
+    On an agentic user's turn, when the file is read through its sharing link, the encoded link in the URL is replaced
+    by `u!redacted`.
+    """
 
     content_type: str
     """MIME type resolved from the response, falling back to the incoming file's."""
@@ -373,9 +386,9 @@ async def open_file_stream(
     Open a byte stream for an inbound file, so every scope's receive path extends this one place rather than branching
     in callers.
 
-    On an agentic user's turn, a file is read as that user through Graph via its `content_url`, in `personal`,
-    `groupChat` and `channel`. On any other turn, a `personal` file is read from its `download_url`. Everything else
-    raises `FileScopeNotSupportedError`.
+    On an agentic user's turn, a file is read as that user through Graph, by its sharing link when the card has one and
+    otherwise by its `content_url`, in `personal`, `groupChat` and `channel`. On any other turn, a `personal` file is
+    read from its `download_url`. Everything else raises `FileScopeNotSupportedError`.
 
     `credential` is the identity used to read the file through Graph. On an agentic user's turn the file is always read
     this way.
@@ -423,8 +436,8 @@ async def _open_agentic_file_stream(
     credential: GraphCredential,
 ) -> AsyncGenerator[OpenedFileStream]:
     """
-    Read a file on an agentic user's turn, through Graph via its `content_url`, as the agentic user. The bot's
-    SharePoint token is never requested or sent.
+    Read a file on an agentic user's turn, through Graph by its sharing link or its `content_url`, as the agentic user.
+    The bot's SharePoint token is never requested or sent.
     """
     if not is_agentic_user_scope(target.scope):
         raise FileScopeNotSupportedError(target.scope)
@@ -432,7 +445,14 @@ async def _open_agentic_file_stream(
     if not target.content_url:
         raise RuntimeError("cannot download file: no content URL is available")
 
-    async with _open_graph_file_stream(target, target.content_url, client=client, credential=credential) as opened:
+    # A card that names a tenant is a bot's file card, whose `downloadUrl` is not a sharing link.
+    tenant_id = (target.tenant_id or "").strip(_ASCII_WHITESPACE)
+    link = (target.download_url or "").strip(_ASCII_WHITESPACE)
+    is_link = not tenant_id and link.lower().startswith("https://")
+
+    async with _open_graph_file_stream(
+        target, link if is_link else target.content_url, client=client, credential=credential, is_link=is_link
+    ) as opened:
         yield opened
 
 
@@ -771,12 +791,15 @@ async def _open_graph_file_stream(
     *,
     client: Optional[httpx2.AsyncClient],
     credential: Optional[GraphCredential],
+    is_link: bool = False,
 ) -> AsyncGenerator[OpenedFileStream]:
     """
     Fetch bytes by resolving the item through Graph's `/shares` endpoint.
 
     Unlike a personal pre-authorized `download_url`, which is fetched without a token when none can be acquired, this is
     an ordinary authenticated Graph call and fails without a bearer token.
+
+    `is_link` says `sharing_url` is the attachment's sharing link rather than its `content_url`.
     """
     actor = credential.actor if credential else None
     token: Optional[str] = None
@@ -802,6 +825,7 @@ async def _open_graph_file_stream(
 
     base_url_root = (credential.base_url_root if credential else None) or "https://graph.microsoft.com"
     url = build_drive_item_content_url(sharing_url, base_url_root)
+    source_url = url.replace(encode_sharing_url(sharing_url), "u!redacted") if is_link else url
     logger.debug(f"resolving bytes through Graph /shares as '{actor}'")
 
     owns_client = client is None
@@ -820,7 +844,19 @@ async def _open_graph_file_stream(
                 # An unconsented scope, a file never shared with this identity, and a drive item that does not exist
                 # are all 403, differing only in message text. The SDK cannot branch on that, but the developer can
                 # read it, so it is carried rather than dropped.
-                raise FileAccessError(response.status_code, actor, await _read_service_error(response))
+                details = await _read_service_error(response)
+                if response.status_code == 401 and _origin_of(str(response.url)) != _origin_of(url):
+                    # Graph redirected the read, and the host it redirected to refused it.
+                    raise FileAccessError(
+                        401,
+                        actor,
+                        details,
+                        message=(
+                            "cannot fetch file bytes through Graph: the redirect to SharePoint was refused for the "
+                            "agentic user. The tenant may have turned off pre-authenticated download URLs"
+                        ),
+                    )
+                raise FileAccessError(response.status_code, actor, details)
 
             if not response.is_success:
                 # An unexpected status here is often diagnosable only from the service message, so Graph's own text is
@@ -836,7 +872,7 @@ async def _open_graph_file_stream(
                 )
 
             content_type = response.headers.get("content-type") or target.content_type or "application/octet-stream"
-            yield OpenedFileStream(chunks=response.aiter_bytes(), source_url=url, content_type=content_type)
+            yield OpenedFileStream(chunks=response.aiter_bytes(), source_url=source_url, content_type=content_type)
         finally:
             await response.aclose()
     finally:
