@@ -1214,7 +1214,7 @@ class TestReadingTheSharingLink:
         def respond(request: httpx2.Request) -> httpx2.Response:
             if request.url.host == "graph.microsoft.com":
                 return httpx2.Response(302, headers={"location": SHAREPOINT_HOP})
-            return httpx2.Response(401, text="SharePoint said no.")
+            return httpx2.Response(401, json={"error": {"code": "unauthenticated", "message": "SharePoint said no."}})
 
         client = httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
 
@@ -1226,10 +1226,12 @@ class TestReadingTheSharingLink:
             ):
                 pass
 
-        assert (type(err.value), err.value.status, err.value.details) == (FileAccessError, 401, "SharePoint said no.")
+        assert (type(err.value), err.value.status, err.value.error_code) == (FileAccessError, 401, "unauthenticated")
+        assert err.value.details == "unauthenticated: SharePoint said no."
         assert str(err.value) == (
             "cannot fetch file bytes through Graph: the redirect to SharePoint was refused for the agentic user. The "
-            "tenant may have turned off pre-authenticated download URLs (service said: SharePoint said no.)"
+            "tenant may have turned off pre-authenticated download URLs (service said: unauthenticated: SharePoint "
+            "said no.)"
         )
         assert "hop-marker" not in str(err.value)
         assert encode_sharing_url(LINK) not in str(err.value)
@@ -1277,6 +1279,31 @@ class TestReadingTheSharingLink:
         assert len(calls) == 2
         assert err.value.status == 401
         assert "redirect to SharePoint" not in str(err.value)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", [401, 403])
+    async def test_keeps_graphs_error_code_from_a_body_that_can_be_read_once(self, status: int):
+        async def body() -> AsyncIterator[bytes]:
+            yield b'{"error": {"code": "accessDenied", "message": "Not shared."}}'
+
+        def respond(request: httpx2.Request) -> httpx2.Response:
+            return httpx2.Response(status, headers={"content-type": "application/json"}, content=body())
+
+        client = httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
+
+        with pytest.raises(FileAccessError) as err:
+            async with open_file_stream(
+                _target(download_url=LINK, content_url=CONTENT_URL),
+                client=client,
+                credential=_credential("agentic_user", AGENTIC_JWT),
+            ):
+                pass
+
+        assert (err.value.status, err.value.error_code, err.value.details) == (
+            status,
+            "accessDenied",
+            "accessDenied: Not shared.",
+        )
 
     @pytest.mark.asyncio
     async def test_keeps_the_permissions_wording_when_graph_itself_answers_401(self):

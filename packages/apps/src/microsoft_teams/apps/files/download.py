@@ -844,19 +844,22 @@ async def _open_graph_file_stream(
                 # An unconsented scope, a file never shared with this identity, and a drive item that does not exist
                 # are all 403, differing only in message text. The SDK cannot branch on that, but the developer can
                 # read it, so it is carried rather than dropped.
-                details = await _read_service_error(response)
+                body = await _read_error_body(response)
+                details = _extract_service_error(body)
+                error_code = _extract_service_error_code(body)
                 if response.status_code == 401 and _origin_of(str(response.url)) != _origin_of(url):
                     # Graph redirected the read, and the host it redirected to refused it.
                     raise FileAccessError(
                         401,
                         actor,
                         details,
+                        error_code=error_code,
                         message=(
                             "cannot fetch file bytes through Graph: the redirect to SharePoint was refused for the "
                             "agentic user. The tenant may have turned off pre-authenticated download URLs"
                         ),
                     )
-                raise FileAccessError(response.status_code, actor, details)
+                raise FileAccessError(response.status_code, actor, details, error_code=error_code)
 
             if not response.is_success:
                 # An unexpected status here is often diagnosable only from the service message, so Graph's own text is

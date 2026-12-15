@@ -256,8 +256,8 @@ class FileAccessError(FileError):
 
     error_code: Optional[str]
     """
-    The service's error code, from a JSON error body's `error.code`. Set only when SharePoint refused a download URL
-    and said one.
+    The service's error code, from a JSON error body's `error.code`, when the refusal's body had one: SharePoint
+    refusing a download URL, or an agentic user's Graph read refused by Graph or, after Graph's redirect, by SharePoint.
     """
 
     def __init__(
