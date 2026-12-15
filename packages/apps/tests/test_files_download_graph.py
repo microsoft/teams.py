@@ -21,6 +21,7 @@ from microsoft_teams.apps.files.download import (
     FileFetchTarget,
     GraphCredential,
     SharePointCredential,
+    UnexpectedActivityError,
     open_file_stream,
 )
 from microsoft_teams.apps.files.errors import (
@@ -167,6 +168,49 @@ class TestGraphSharePath:
 
         assert err.value.actor == "agentic_user"
         assert err.value.cause == "AADSTS7000215: Invalid client secret provided."
+        assert str(err.value) == (
+            "cannot fetch file bytes through Graph: the agentic user's token could not be acquired "
+            "(AADSTS7000215: Invalid client secret provided.)"
+        )
+        assert (err.value.__cause__, err.value.__context__) == (None, None)
+        assert len(rec.calls) == 0
+
+    @pytest.mark.asyncio
+    async def test_says_the_token_could_not_be_acquired_when_the_failure_has_no_message(self):
+        rec = _Recorder([200])
+
+        async def times_out() -> Optional[str]:
+            raise TimeoutError()
+
+        with pytest.raises(FileCredentialError) as err:
+            async with open_file_stream(
+                _target(content_url=CONTENT_URL),
+                client=rec.client,
+                credential=GraphCredential(actor="agentic_user", token=times_out),
+            ):
+                pass
+
+        assert str(err.value) == "cannot fetch file bytes through Graph: the agentic user's token could not be acquired"
+        assert len(rec.calls) == 0
+
+    @pytest.mark.asyncio
+    async def test_reports_an_unexpected_activity_before_a_token_that_could_not_be_acquired(self):
+        rec = _Recorder([200])
+
+        async def unexpected() -> Optional[str]:
+            raise UnexpectedActivityError("agentic user recipient has no agentic user ID")
+
+        with pytest.raises(FileCredentialError) as err:
+            async with open_file_stream(
+                _target(content_url=CONTENT_URL),
+                client=rec.client,
+                credential=GraphCredential(actor="agentic_user", token=unexpected),
+            ):
+                pass
+
+        assert str(err.value) == (
+            "cannot fetch file bytes through Graph: unexpected activity: agentic user recipient has no agentic user ID"
+        )
         assert len(rec.calls) == 0
 
     @pytest.mark.asyncio
@@ -183,6 +227,8 @@ class TestGraphSharePath:
                 pass
 
         assert err.value.actor == "agentic_user"
+        assert "no usable Graph permissions" in str(err.value)
+        assert err.value.cause is None
         assert len(rec.calls) == 0
 
     @pytest.mark.asyncio

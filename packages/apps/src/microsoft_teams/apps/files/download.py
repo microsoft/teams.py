@@ -779,16 +779,26 @@ async def _open_graph_file_stream(
     an ordinary authenticated Graph call and fails without a bearer token.
     """
     actor = credential.actor if credential else None
-    token, token_failure, unexpected_activity = await _try_resolve_token(credential)
-
-    if unexpected_activity:
-        error = FileCredentialError(actor, token_failure)
-        error.args = (f"cannot fetch file bytes through Graph: unexpected activity: {token_failure}",)
-        raise error
+    token: Optional[str] = None
+    token_error: Optional[FileCredentialError] = None
+    if credential is not None:
+        try:
+            token = await credential.token()
+        except Exception as err:  # noqa: BLE001 - any acquisition failure surfaces as a FileCredentialError
+            failure = str(err)
+            logger.debug(f"could not acquire a Graph token: {failure}")
+            token_error = FileCredentialError(actor, failure)
+            if isinstance(err, UnexpectedActivityError):
+                token_error.args = (f"cannot fetch file bytes through Graph: unexpected activity: {failure}",)
+            else:
+                reason = "cannot fetch file bytes through Graph: the agentic user's token could not be acquired"
+                token_error.args = (f"{reason} ({failure})" if failure else reason,)
+    if token_error is not None:
+        raise token_error
 
     # Detectable before any HTTP call, so a missing consent names itself instead of arriving as an opaque Graph 401.
     if not token or _carries_no_graph_permissions(token):
-        raise FileCredentialError(actor, token_failure)
+        raise FileCredentialError(actor)
 
     base_url_root = (credential.base_url_root if credential else None) or "https://graph.microsoft.com"
     url = build_drive_item_content_url(sharing_url, base_url_root)
@@ -978,28 +988,6 @@ def _truncate(text: str) -> Optional[str]:
     if not collapsed:
         return None
     return collapsed[:_ERROR_BODY_LIMIT] + "..." if len(collapsed) > _ERROR_BODY_LIMIT else collapsed
-
-
-async def _try_resolve_token(
-    credential: Optional[GraphCredential],
-) -> tuple[Optional[str], Optional[str], bool]:
-    """
-    Resolve a Graph token without raising, returning the token, the reason acquisition raised when it did, and whether
-    that was because the activity isn't one Teams sends.
-
-    On the expiry path the caller already holds a more precise error, so an acquisition failure must leave it intact
-    rather than surfacing as an unrelated exception. The reason is returned rather than only logged because an
-    acquisition that threw is not the same as an identity with no permissions, and the guidance differs.
-    """
-    if credential is None:
-        return None, None, False
-
-    try:
-        return await credential.token(), None, False
-    except Exception as err:  # noqa: BLE001 - any acquisition failure degrades to "no token", by design
-        failure = str(err)
-        logger.debug(f"could not acquire a Graph token: {failure}")
-        return None, failure, isinstance(err, UnexpectedActivityError)
 
 
 _NO_CREDENTIAL_PASSED = "no SharePoint credential was passed"
