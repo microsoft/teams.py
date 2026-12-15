@@ -26,7 +26,7 @@ logger = logging.getLogger(__name__)
 
 
 class PlanReplyChain(CustomBaseModel):
-    """Reply chain (thread) of a chat that a Plan completion is posted to, as for ``ctx.send``.
+    """Reply chain (thread) of a chat that a Plan completion is posted to.
 
     ``chat_or_channel_id`` is ``channel_data.chat.id`` and ``reply_chain_id`` is ``channel_data.reply_chain.id``.
     """
@@ -52,7 +52,7 @@ class PlanOptions(TypedDict):
     service URL before sends, while the serialized Plan itself remains a lightweight record
     of the conversation and prompt binding.
 
-    ``reply_chain`` is the reply chain (thread) of a chat that ``complete`` posts to, as ``ctx.send`` does.
+    ``reply_chain`` is the reply chain (thread) of a chat that ``complete`` posts to.
     Omit it in a channel, where ``conversation_id`` already identifies the thread, or to post the completion at the
     top level. Typing updates (start, update, stop, error) are sent to the conversation, as ``ctx.send``
     does for typing activities.
