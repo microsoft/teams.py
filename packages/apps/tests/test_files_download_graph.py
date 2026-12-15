@@ -12,7 +12,7 @@ import json
 import logging
 import time
 import weakref
-from typing import List, Optional
+from typing import AsyncIterator, List, Optional
 from unittest.mock import AsyncMock
 
 import httpx2
@@ -27,6 +27,7 @@ from microsoft_teams.apps.files.errors import (
     FileAccessError,
     FileActor,
     FileCredentialError,
+    FileDownloadError,
     FileScopeNotSupportedError,
     FileUrlExpiredError,
 )
@@ -310,24 +311,93 @@ class TestGraphSharePath:
         assert err.value.actor == "agentic_user"
 
     @pytest.mark.asyncio
-    async def test_names_the_identity_and_carries_the_service_message_on_an_unmapped_status(self):
-        # A status outside 401/403 is not a typed reason, so the only diagnosis a caller gets is what the service
-        # said and who was refused. An identity with no provisioned drive is the case that makes this matter,
-        # because Graph answers the drive lookup rather than the sharing token and the message is the only tell.
+    async def test_carries_the_service_message_on_a_status_other_than_401_or_403(self):
+        # An identity with no provisioned drive is the case that makes this matter, because Graph answers the drive
+        # lookup rather than the sharing token and the message is the only tell.
         rec = _Recorder(
             [404],
             error_body='{"error": {"code": "ResourceNotFound", "message": "Unable to retrieve user\'s mysite URL."}}',
         )
 
-        with pytest.raises(RuntimeError) as err:
+        with pytest.raises(FileDownloadError) as err:
             async with open_file_stream(
                 _target(content_url=CONTENT_URL), client=rec.client, credential=_credential("agentic_user", AGENTIC_JWT)
             ):
                 pass
 
-        assert "agentic_user" in str(err.value)
-        assert "404" in str(err.value)
-        assert "mysite" in str(err.value)
+        assert (err.value.reason, err.value.status, err.value.error_code) == ("not_found", 404, "ResourceNotFound")
+        assert err.value.details == "ResourceNotFound: Unable to retrieve user's mysite URL."
+        assert str(err.value).endswith("(service said: ResourceNotFound: Unable to retrieve user's mysite URL.)")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "status,retry_after,reason",
+        [
+            (404, None, "not_found"),
+            (429, None, "throttled"),
+            (503, "30", "throttled"),
+            (503, None, "failed"),
+            (500, None, "failed"),
+            (400, None, "failed"),
+            (409, None, "failed"),
+        ],
+    )
+    async def test_raises_file_download_error_for_a_status_other_than_401_or_403(
+        self, status: int, retry_after: Optional[str], reason: str
+    ):
+        def respond(request: httpx2.Request) -> httpx2.Response:
+            headers = {"retry-after": retry_after} if retry_after else {}
+            return httpx2.Response(
+                status, json={"error": {"code": "someCode", "message": "Graph said so."}}, headers=headers
+            )
+
+        client = httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
+
+        with pytest.raises(FileDownloadError) as err:
+            async with open_file_stream(
+                _target(content_url=CONTENT_URL), client=client, credential=_credential("agentic_user", AGENTIC_JWT)
+            ):
+                pass
+
+        error = err.value
+        assert (error.reason, error.status, error.error_code, error.retry_after) == (
+            reason,
+            status,
+            "someCode",
+            retry_after,
+        )
+        assert error.details == "someCode: Graph said so."
+
+    @pytest.mark.asyncio
+    async def test_reads_the_code_and_the_details_from_an_error_body_that_can_be_read_once(self):
+        async def body() -> AsyncIterator[bytes]:
+            yield b'{"error": {"code": "itemNotFound", "message": "The item is gone."}}'
+
+        def respond(request: httpx2.Request) -> httpx2.Response:
+            return httpx2.Response(404, headers={"content-type": "application/json"}, content=body())
+
+        client = httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
+
+        with pytest.raises(FileDownloadError) as err:
+            async with open_file_stream(
+                _target(content_url=CONTENT_URL), client=client, credential=_credential("agentic_user", AGENTIC_JWT)
+            ):
+                pass
+
+        assert (err.value.error_code, err.value.details) == ("itemNotFound", "itemNotFound: The item is gone.")
+
+    @pytest.mark.asyncio
+    async def test_keeps_a_non_json_error_body_as_the_details_with_no_error_code(self):
+        rec = _Recorder([502], error_body="Bad gateway")
+
+        with pytest.raises(FileDownloadError) as err:
+            async with open_file_stream(
+                _target(content_url=CONTENT_URL), client=rec.client, credential=_credential("agentic_user", AGENTIC_JWT)
+            ):
+                pass
+
+        assert (err.value.reason, err.value.status, err.value.details) == ("failed", 502, "Bad gateway")
+        assert err.value.error_code is None
 
 
 class TestGraphRouteOutsidePersonalScope:

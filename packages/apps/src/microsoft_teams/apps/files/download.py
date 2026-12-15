@@ -715,7 +715,10 @@ async def _download_url_error(
 
 
 def _download_reason_of(status: int, retry_after: Optional[str]) -> FileDownloadReason:
-    """Why a request whose status isn't a success failed, for any status but a `401` or `403` on a download URL."""
+    """
+    Why a request whose status isn't a success failed, for any status but a `401` or `403` on a download URL or an
+    agentic user's Graph read.
+    """
     if status == 404:
         return "not_found"
 
@@ -810,14 +813,17 @@ async def _open_graph_file_stream(
                 raise FileAccessError(response.status_code, actor, await _read_service_error(response))
 
             if not response.is_success:
-                # Carry Graph's own text and name the identity, as the 401/403 arm does. An unexpected status here is
-                # often diagnosable only from the service message, so dropping it leaves a bare status code.
-                details = await _read_service_error(response)
-                message = (
-                    f"failed to download file through Graph as '{actor or 'app'}': "
-                    f"{response.status_code} {response.reason_phrase}"
-                ).strip()
-                raise RuntimeError(f"{message} ({details})" if details else message)
+                # An unexpected status here is often diagnosable only from the service message, so Graph's own text is
+                # carried as the 401/403 arm does.
+                body = await _read_error_body(response)
+                retry_after = _retry_after_of(response)
+                raise FileDownloadError(
+                    _download_reason_of(response.status_code, retry_after),
+                    response.status_code,
+                    error_code=_extract_service_error_code(body),
+                    retry_after=retry_after,
+                    details=_extract_service_error(body),
+                )
 
             content_type = response.headers.get("content-type") or target.content_type or "application/octet-stream"
             yield OpenedFileStream(chunks=response.aiter_bytes(), source_url=url, content_type=content_type)
