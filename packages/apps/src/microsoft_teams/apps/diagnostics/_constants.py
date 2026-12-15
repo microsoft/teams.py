@@ -45,6 +45,13 @@ class _AppAttributeNames:
     files_download_error_code: str = "files.download.error_code"
     files_download_error_reason: str = "files.download.error_reason"
     files_download_no_token_reason: str = "files.download.no_token_reason"
+    files_download_route: str = "files.download.route"
+    """
+    On an agentic user's turn: on the span, which read produced the result; on the counter, which read the request
+    was.
+    One of `link` or `content_url`.
+    Not set on other reads.
+    """
     files_download_stopped: str = "files.download.stopped"
     files_download_token: str = "files.download.token"
     files_download_url_expired: str = "files.download.url.expired"
@@ -119,8 +126,8 @@ class _AppAuthTokenResults:
 @dataclass(frozen=True)
 class _AppFilesDownloadErrorReasons:
     """
-    Why a download URL request failed. ``cancelled`` and ``network`` mean it got no response: the caller cancelled it,
-    or it failed for any other reason.
+    Why a download URL or Graph request failed.
+    ``cancelled`` and ``network`` mean it got no response: the caller cancelled it, or it failed for any other reason.
     """
 
     cancelled: str = "cancelled"
@@ -148,6 +155,14 @@ class _AppFilesDownloadTokens:
 
     not_sent: str = "not_sent"
     sent: str = "sent"
+
+
+@dataclass(frozen=True)
+class _AppFilesDownloadRoutes:
+    """Which read produced an agentic user's file: its sharing link or its ``content_url``."""
+
+    link: str = "link"
+    content_url: str = "content_url"
 
 
 @dataclass(frozen=True)
@@ -233,6 +248,7 @@ APP_AUTH_TENANT_SOURCES = _AppAuthTenantSources()
 APP_AUTH_TOKEN_RESULTS = _AppAuthTokenResults()
 APP_FILES_DOWNLOAD_ERROR_REASONS = _AppFilesDownloadErrorReasons()
 APP_FILES_DOWNLOAD_NO_TOKEN_REASONS = _AppFilesDownloadNoTokenReasons()
+APP_FILES_DOWNLOAD_ROUTES = _AppFilesDownloadRoutes()
 APP_FILES_DOWNLOAD_TOKENS = _AppFilesDownloadTokens()
 APP_FILES_DOWNLOAD_URL_EXPIRED = _AppFilesDownloadUrlExpired()
 APP_HANDLER_DISPATCHES = _AppHandlerDispatches()

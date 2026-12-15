@@ -64,8 +64,9 @@ def get_files_download_requests_counter() -> Counter:
     return get_meter().create_counter(
         APP_METRIC_NAMES.files_download_requests,
         description=(
-            "Number of requests the file helpers sent to a personal file's download URL, plus downloads stopped "
-            "because there was no SharePoint token for a URL that isn't pre-authorized."
+            "Number of requests the file helpers sent to a personal file's download URL or, on an agentic user's "
+            "turn, to Graph, plus downloads stopped because there was no SharePoint token for a URL that isn't "
+            "pre-authorized."
         ),
     )
 
@@ -132,8 +133,8 @@ def record_configured_credentials(attribute_sets: Iterable[Mapping[str, str]]) -
 
 def record_files_download_request(attributes: Mapping[str, AttributeValue]) -> None:
     """
-    Record a file download request sent by the file helpers, or a download stopped because there was no SharePoint
-    token for a URL that isn't pre-authorized.
+    Record a file download request sent by the file helpers to a personal file's download URL or, on an agentic user's
+    turn, to Graph, or a download stopped because there was no SharePoint token for a URL that isn't pre-authorized.
     """
     get_files_download_requests_counter().add(1, attributes)
 

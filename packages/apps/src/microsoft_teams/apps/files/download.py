@@ -11,7 +11,7 @@ import logging
 import re
 import weakref
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Literal, Optional, Union, assert_never, cast
@@ -20,7 +20,7 @@ from urllib.parse import parse_qsl, urlsplit
 import httpx2
 from microsoft_teams.api import Account, ConversationType
 from microsoft_teams.common.http.client_token import Token, resolve_token
-from opentelemetry.trace import Span, SpanKind
+from opentelemetry.trace import Span, SpanKind, Status, StatusCode
 from opentelemetry.util.types import AttributeValue
 
 from ..auth._sharepoint import ClientSecretSharePointTokenError, is_sharepoint_scope
@@ -33,6 +33,7 @@ from ..diagnostics._constants import (
     APP_AUTH_TOKEN_RESULTS,
     APP_FILES_DOWNLOAD_ERROR_REASONS,
     APP_FILES_DOWNLOAD_NO_TOKEN_REASONS,
+    APP_FILES_DOWNLOAD_ROUTES,
     APP_FILES_DOWNLOAD_TOKENS,
     APP_FILES_DOWNLOAD_URL_EXPIRED,
     APP_SPAN_NAMES,
@@ -450,9 +451,39 @@ async def _open_agentic_file_stream(
     link = (target.download_url or "").strip(_ASCII_WHITESPACE)
     is_link = not tenant_id and link.lower().startswith("https://")
 
-    async with _open_graph_file_stream(
-        target, link if is_link else target.content_url, client=client, credential=credential, is_link=is_link
-    ) as opened:
+    attributes: dict[str, AttributeValue] = {
+        APP_ATTRIBUTE_NAMES.files_download_route: (
+            APP_FILES_DOWNLOAD_ROUTES.link if is_link else APP_FILES_DOWNLOAD_ROUTES.content_url
+        )
+    }
+
+    async with AsyncExitStack() as stack:
+        with get_tracer().start_as_current_span(
+            APP_SPAN_NAMES.files_download,
+            kind=SpanKind.INTERNAL,
+            record_exception=False,
+            set_status_on_exception=False,
+        ) as span:
+            try:
+                opened = await stack.enter_async_context(
+                    _open_graph_file_stream(
+                        target,
+                        link if is_link else target.content_url,
+                        client=client,
+                        credential=credential,
+                        is_link=is_link,
+                        span=span,
+                        attributes=attributes,
+                    )
+                )
+            except BaseException:
+                # Set without a description; the span records the route, status, error reason and error code.
+                span.set_status(Status(StatusCode.ERROR))
+                raise
+            finally:
+                span.set_attributes(attributes)
+
+        # The span ends here, so it covers the request but not the caller reading the bytes.
         yield opened
 
 
@@ -791,7 +822,9 @@ async def _open_graph_file_stream(
     *,
     client: Optional[httpx2.AsyncClient],
     credential: Optional[GraphCredential],
-    is_link: bool = False,
+    is_link: bool,
+    span: Span,
+    attributes: dict[str, AttributeValue],
 ) -> AsyncGenerator[OpenedFileStream]:
     """
     Fetch bytes by resolving the item through Graph's `/shares` endpoint.
@@ -799,7 +832,8 @@ async def _open_graph_file_stream(
     Unlike a personal pre-authorized `download_url`, which is fetched without a token when none can be acquired, this is
     an ordinary authenticated Graph call and fails without a bearer token.
 
-    `is_link` says `sharing_url` is the attachment's sharing link rather than its `content_url`.
+    `is_link` says `sharing_url` is the attachment's sharing link rather than its `content_url`. Each request is
+    counted with `attributes`, which the caller also puts on `span`; the service's error code goes on `span` only.
     """
     actor = credential.actor if credential else None
     token: Optional[str] = None
@@ -837,42 +871,67 @@ async def _open_graph_file_stream(
         request = http.build_request(
             "GET", url, headers={"Authorization": f"Bearer {token}", "Prefer": _AGENTIC_USER_GRAPH_PREFER}
         )
-        response = await _send_following_https_redirects(http, request)
+        try:
+            response = await _send_following_https_redirects(http, request)
+        except BaseException as error:
+            attributes[APP_ATTRIBUTE_NAMES.files_download_error_reason] = (
+                APP_FILES_DOWNLOAD_ERROR_REASONS.cancelled
+                if isinstance(error, asyncio.CancelledError)
+                else APP_FILES_DOWNLOAD_ERROR_REASONS.network
+            )
+            record_files_download_request(attributes)
+            raise
+
+        attributes[APP_ATTRIBUTE_NAMES.http_response_status_code] = response.status_code
 
         try:
-            if response.status_code in (401, 403):
-                # An unconsented scope, a file never shared with this identity, and a drive item that does not exist
-                # are all 403, differing only in message text. The SDK cannot branch on that, but the developer can
-                # read it, so it is carried rather than dropped.
-                body = await _read_error_body(response)
-                details = _extract_service_error(body)
-                error_code = _extract_service_error_code(body)
-                if response.status_code == 401 and _origin_of(str(response.url)) != _origin_of(url):
-                    # Graph redirected the read, and the host it redirected to refused it.
-                    raise FileAccessError(
-                        401,
-                        actor,
-                        details,
-                        error_code=error_code,
-                        message=(
-                            "cannot fetch file bytes through Graph: the redirect to SharePoint was refused for the "
-                            "agentic user. The tenant may have turned off pre-authenticated download URLs"
-                        ),
+            # Counted once the status is known, also when the caller is cancelled while the error body is read.
+            try:
+                if response.status_code in (401, 403):
+                    # An unconsented scope, a file never shared with this identity, and a drive item that does not
+                    # exist are all 403, differing only in message text. The SDK cannot branch on that, but the
+                    # developer can read it, so it is carried rather than dropped.
+                    body = await _read_error_body(response)
+                    details = _extract_service_error(body)
+                    error_code = _extract_service_error_code(body)
+                    attributes[APP_ATTRIBUTE_NAMES.files_download_error_reason] = (
+                        APP_FILES_DOWNLOAD_ERROR_REASONS.refused
                     )
-                raise FileAccessError(response.status_code, actor, details, error_code=error_code)
+                    if error_code:
+                        span.set_attribute(APP_ATTRIBUTE_NAMES.files_download_error_code, error_code)
+                    if response.status_code == 401 and _origin_of(str(response.url)) != _origin_of(url):
+                        # Graph redirected the read, and the host it redirected to refused it.
+                        raise FileAccessError(
+                            401,
+                            actor,
+                            details,
+                            error_code=error_code,
+                            message=(
+                                "cannot fetch file bytes through Graph: the redirect to SharePoint was refused for the "
+                                "agentic user. The tenant may have turned off pre-authenticated download URLs"
+                            ),
+                        )
+                    raise FileAccessError(response.status_code, actor, details, error_code=error_code)
 
-            if not response.is_success:
-                # An unexpected status here is often diagnosable only from the service message, so Graph's own text is
-                # carried as the 401/403 arm does.
-                body = await _read_error_body(response)
-                retry_after = _retry_after_of(response)
-                raise FileDownloadError(
-                    _download_reason_of(response.status_code, retry_after),
-                    response.status_code,
-                    error_code=_extract_service_error_code(body),
-                    retry_after=retry_after,
-                    details=_extract_service_error(body),
-                )
+                if not response.is_success:
+                    # An unexpected status here is often diagnosable only from the service message, so Graph's own text
+                    # is carried as the 401/403 arm does.
+                    body = await _read_error_body(response)
+                    retry_after = _retry_after_of(response)
+                    reason = _download_reason_of(response.status_code, retry_after)
+                    error_code = _extract_service_error_code(body)
+                    attributes[APP_ATTRIBUTE_NAMES.files_download_error_reason] = _download_reason_attribute(reason)
+                    if error_code:
+                        span.set_attribute(APP_ATTRIBUTE_NAMES.files_download_error_code, error_code)
+                    raise FileDownloadError(
+                        reason,
+                        response.status_code,
+                        error_code=error_code,
+                        retry_after=retry_after,
+                        details=_extract_service_error(body),
+                    )
+            finally:
+                record_files_download_request(attributes)
 
             content_type = response.headers.get("content-type") or target.content_type or "application/octet-stream"
             yield OpenedFileStream(chunks=response.aiter_bytes(), source_url=source_url, content_type=content_type)
