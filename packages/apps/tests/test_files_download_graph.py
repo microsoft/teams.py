@@ -1389,7 +1389,7 @@ class TestReadingTheSharingLink:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("download_url", [LINK, None], ids=["link", "content-url"])
-    async def test_reads_the_file_when_graph_returns_the_bytes_directly(self, download_url: Optional[str]):
+    async def test_reads_the_file_when_graph_answers_without_a_redirect(self, download_url: Optional[str]):
         rec = _Recorder([200])
 
         async with open_file_stream(

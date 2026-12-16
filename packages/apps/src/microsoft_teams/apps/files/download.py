@@ -98,7 +98,8 @@ _ASCII_WHITESPACE = " \t\n\v\f\r"
 
 # The `Prefer` value sent on every Graph read on an agentic user's turn.
 # `redeemSharingLink` asks Graph to redeem a sharing link for the agentic user.
-# `useGraphUrl` asks Graph to return the bytes itself instead of redirecting, where the tenant supports it.
+# `useGraphUrl` asks Graph to keep the download on a Graph address rather than redirecting to SharePoint, where the
+# tenant supports it.
 # Redeeming adds the agentic user to the file's access list.
 # Graph ignores either value where it does not apply.
 _AGENTIC_USER_GRAPH_PREFER = "redeemSharingLink, useGraphUrl"
