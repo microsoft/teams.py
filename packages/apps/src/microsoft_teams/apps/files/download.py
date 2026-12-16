@@ -947,7 +947,7 @@ async def _open_graph_file_stream(
                     # exist are all 403, differing only in message text. The SDK cannot branch on that, but the
                     # developer can read it, so it is carried rather than dropped.
                     body = await _read_error_body(response)
-                    details = _extract_service_error(body)
+                    details = _service_text_of(body, is_link, sharing_url)
                     error_code = _extract_service_error_code(body)
                     attributes[APP_ATTRIBUTE_NAMES.files_download_error_reason] = (
                         APP_FILES_DOWNLOAD_ERROR_REASONS.refused
@@ -983,7 +983,7 @@ async def _open_graph_file_stream(
                         response.status_code,
                         error_code=error_code,
                         retry_after=retry_after,
-                        details=_extract_service_error(body),
+                        details=_service_text_of(body, is_link, sharing_url),
                     )
             finally:
                 record_files_download_request(attributes)
@@ -1119,6 +1119,30 @@ def _extract_service_error(raw: Optional[str]) -> Optional[str]:
         pass  # Not JSON. The raw text is still better than nothing.
 
     return _truncate(raw)
+
+
+def _service_text_of(raw: Optional[str], is_link: bool, link: str) -> Optional[str]:
+    """
+    The service's text from an error body.
+    On a sharing link read, any address on the link's host and any encoded sharing link are replaced by `redacted`.
+    """
+    text = _extract_service_error(raw)
+    if not text or not is_link:
+        return text
+
+    encoded = re.sub(r"u![A-Za-z0-9_-]+", "redacted", text)
+    try:
+        host = urlsplit(link).hostname
+    except ValueError:
+        host = None
+    if not host:
+        return encoded
+    if ":" in host:
+        host = f"[{host}]"
+
+    # A slash may arrive JSON-escaped when the body was too long to parse.
+    address = re.compile(rf"https?:\\?/\\?/{re.escape(host)}[^\s\"'<>]*", re.IGNORECASE)
+    return address.sub("redacted", encoded)
 
 
 def _extract_service_error_code(raw: Optional[str]) -> Optional[str]:

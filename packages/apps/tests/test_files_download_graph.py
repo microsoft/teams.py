@@ -10,6 +10,7 @@ import base64
 import gc
 import json
 import logging
+import re
 import time
 import weakref
 from typing import AsyncIterator, List, Optional
@@ -1615,3 +1616,152 @@ class TestFallingBackToTheContentUrl:
 
         await _read_link(httpx2.AsyncClient(transport=httpx2.MockTransport(respond)))
         assert closed == [True]
+
+
+class TestGraphsTextOnALinkRead:
+    LINK_PATH = "https://contoso-my.sharepoint.com/:b:/g/personal/a/EaBcDeF"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "message",
+        [
+            f"The Web application at {LINK} could not be found.",
+            f"The Web application at {LINK_PATH} could not be found.",
+            f"The Web application at {LINK_PATH.replace('contoso-my.sharepoint.com', 'CONTOSO-MY.SHAREPOINT.COM')} "
+            "could not be found.",
+            f"The Web application at {LINK_PATH.replace('.com/', '.com:443/')}/ could not be found.",
+            f"The Web application at {LINK_PATH.replace('/', chr(92) + '/')} could not be found.",
+            f"The share {encode_sharing_url(LINK)} could not be found.",
+            f"{'x' * 1940} The Web application at {LINK} could not be found.",
+        ],
+        ids=[
+            "the link",
+            "the link without its query",
+            "the link with its host in upper case",
+            "the link with a port and a trailing slash",
+            "the link with escaped slashes",
+            "the encoded link",
+            "the link cut off where the text was truncated",
+        ],
+    )
+    async def test_replaces_the_link_in_the_details_and_the_message(self, message: str):
+        client, _ = _link_then_content_url(
+            _graph_error(404, "itemNotFound", message), _graph_error(404, "itemNotFound")
+        )
+
+        with pytest.raises(FileDownloadError) as err:
+            await _read_link(client)
+
+        cause = err.value.__cause__
+        assert isinstance(cause, FileDownloadError)
+        for text in (cause.details or "", str(cause), str(err.value)):
+            assert not re.search(r"EaBcDeF|xYz12|personal", text, re.IGNORECASE)
+            assert encode_sharing_url(LINK) not in text
+        assert "redacted" in (cause.details or "")
+
+    @pytest.mark.asyncio
+    async def test_replaces_the_link_in_a_403s_details_too(self):
+        client, _ = _link_then_content_url(
+            _graph_error(403, "itemNotFound", f"The Web application at {LINK} could not be found."),
+            _graph_error(403, "accessDenied", "Access denied"),
+        )
+
+        with pytest.raises(FileAccessError) as err:
+            await _read_link(client)
+
+        cause = err.value.__cause__
+        assert isinstance(cause, FileAccessError)
+        assert cause.details == "itemNotFound: The Web application at redacted could not be found."
+
+    @pytest.mark.asyncio
+    async def test_keeps_a_content_url_reads_text_as_graph_sent_it(self):
+        message = f"The Web application at {CONTENT_URL} could not be found."
+        client = httpx2.AsyncClient(
+            transport=httpx2.MockTransport(lambda _: _graph_error(404, "itemNotFound", message))
+        )
+
+        with pytest.raises(FileDownloadError) as err:
+            async with open_file_stream(
+                _target(content_url=CONTENT_URL),
+                client=client,
+                credential=_credential("agentic_user", AGENTIC_JWT),
+            ):
+                pass
+
+        assert err.value.details == f"itemNotFound: {message}"
+
+    @pytest.mark.asyncio
+    async def test_falls_back_when_the_link_has_no_host_it_can_read(self, caplog: pytest.LogCaptureFixture):
+        link = "https://[bad/x"
+        calls: List[httpx2.Request] = []
+
+        def respond(request: httpx2.Request) -> httpx2.Response:
+            calls.append(request)
+            if encode_sharing_url(link) in str(request.url):
+                return _graph_error(400, "invalidRequest", f"The share {encode_sharing_url(link)} is not valid.")
+            return httpx2.Response(200, content=b"bytes")
+
+        async with open_file_stream(
+            _target(download_url=link, content_url=CONTENT_URL),
+            client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
+            credential=_credential("agentic_user", AGENTIC_JWT),
+        ) as opened:
+            assert await collect_stream(opened.chunks) == b"bytes"
+
+        assert len(calls) == 2
+        assert len([r for r in caplog.records if r.levelname == "WARNING"]) == 1
+
+    @staticmethod
+    async def _link_read_error(link: str, message: str) -> Exception:
+        """The link read's error when Graph answers it 404 with `message`, and the `content_url` read 404 too."""
+
+        def respond(request: httpx2.Request) -> httpx2.Response:
+            if encode_sharing_url(link) in str(request.url):
+                return _graph_error(404, "itemNotFound", message)
+            return _graph_error(404, "itemNotFound")
+
+        with pytest.raises(FileDownloadError) as err:
+            async with open_file_stream(
+                _target(download_url=link, content_url=CONTENT_URL),
+                client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
+                credential=_credential("agentic_user", AGENTIC_JWT),
+            ):
+                pass
+        assert isinstance(err.value.__cause__, FileDownloadError)
+        return err.value.__cause__
+
+    @pytest.mark.asyncio
+    async def test_replaces_every_copy_of_the_link_and_its_encoded_form(self):
+        encoded = encode_sharing_url(LINK)
+        cause = await self._link_read_error(LINK, f"{LINK} and {LINK} or {encoded} and {encoded} here.")
+
+        assert cause.details == "itemNotFound: redacted and redacted or redacted and redacted here."
+
+    @pytest.mark.asyncio
+    async def test_replaces_a_host_with_regex_characters_but_not_a_lookalike(self):
+        link = "https://a(b).com/x/EaBcDeF"
+        cause = await self._link_read_error(link, f"Not at {link} but try https://ab.com/keep.")
+
+        assert cause.details == "itemNotFound: Not at redacted but try https://ab.com/keep."
+
+    @pytest.mark.asyncio
+    async def test_replaces_an_ipv6_host(self):
+        link = "https://[::1]/x/EaBcDeF"
+        cause = await self._link_read_error(link, f"The Web application at {link} could not be found.")
+
+        assert cause.details == "itemNotFound: The Web application at redacted could not be found."
+
+    @pytest.mark.asyncio
+    async def test_keeps_the_text_and_the_typed_error_when_the_link_has_no_host(self):
+        cause = await self._link_read_error(
+            "https://", f"The share https:// ({encode_sharing_url('https://')}) is invalid."
+        )
+
+        assert cause.details == "itemNotFound: The share https:// (redacted) is invalid."
+
+    @pytest.mark.asyncio
+    async def test_replaces_only_the_encoded_link_when_the_link_cannot_be_parsed(self):
+        link = "https://[bad/x"
+        cause = await self._link_read_error(link, f"The share {link} ({encode_sharing_url(link)}) is invalid.")
+
+        assert cause.details == f"itemNotFound: The share {link} (redacted) is invalid."
