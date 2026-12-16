@@ -467,7 +467,7 @@ async def _open_agentic_file_stream(
             # The span describes the read that produced the result.
             outcome: dict[str, AttributeValue] = {}
 
-            async def read(sharing_url: str, route: str, is_link: bool) -> OpenedFileStream:
+            async def read(sharing_url: str, route: str) -> OpenedFileStream:
                 attributes: dict[str, AttributeValue] = {APP_ATTRIBUTE_NAMES.files_download_route: route}
                 span_attributes: dict[str, AttributeValue] = {}
                 try:
@@ -477,7 +477,7 @@ async def _open_agentic_file_stream(
                             sharing_url,
                             client=client,
                             credential=credential,
-                            is_link=is_link,
+                            route=route,
                             attributes=attributes,
                             span_attributes=span_attributes,
                         )
@@ -491,7 +491,7 @@ async def _open_agentic_file_stream(
                 if is_link:
                     opened = await _read_link_falling_back_to_content_url(read, link, content_url, outcome)
                 else:
-                    opened = await read(content_url, APP_FILES_DOWNLOAD_ROUTES.content_url, False)
+                    opened = await read(content_url, APP_FILES_DOWNLOAD_ROUTES.content_url)
             except BaseException:
                 # Set without a description; the span records the route, status, error reason and error code.
                 span.set_status(Status(StatusCode.ERROR))
@@ -504,7 +504,7 @@ async def _open_agentic_file_stream(
 
 
 async def _read_link_falling_back_to_content_url(
-    read: Callable[[str, str, bool], Awaitable[OpenedFileStream]],
+    read: Callable[[str, str], Awaitable[OpenedFileStream]],
     link: str,
     content_url: str,
     outcome: dict[str, AttributeValue],
@@ -516,7 +516,7 @@ async def _read_link_falling_back_to_content_url(
     cause.
     """
     try:
-        return await read(link, APP_FILES_DOWNLOAD_ROUTES.link, True)
+        return await read(link, APP_FILES_DOWNLOAD_ROUTES.link)
     except (FileAccessError, FileDownloadError) as error:
         # Only a 403, or a 400 or 404, falls back to `content_url`.
         if not (error.status == 403 if isinstance(error, FileAccessError) else error.status in (400, 404)):
@@ -534,7 +534,7 @@ async def _read_link_falling_back_to_content_url(
         "developer's behalf"
     )
     try:
-        return await read(content_url, APP_FILES_DOWNLOAD_ROUTES.fallback, False)
+        return await read(content_url, APP_FILES_DOWNLOAD_ROUTES.fallback)
     except (FileAccessError, FileDownloadError) as content_url_error:
         message = content_url_error.args[0]
         separator = " " if message.endswith(".") else ". "
@@ -881,7 +881,7 @@ async def _open_graph_file_stream(
     *,
     client: Optional[httpx2.AsyncClient],
     credential: Optional[GraphCredential],
-    is_link: bool,
+    route: str,
     attributes: dict[str, AttributeValue],
     span_attributes: dict[str, AttributeValue],
 ) -> AsyncGenerator[OpenedFileStream]:
@@ -891,8 +891,9 @@ async def _open_graph_file_stream(
     Unlike a personal pre-authorized `download_url`, which is fetched without a token when none can be acquired, this is
     an ordinary authenticated Graph call and fails without a bearer token.
 
-    `is_link` says `sharing_url` is the attachment's sharing link rather than its `content_url`. The request is
-    counted with `attributes`; the service's error code goes in `span_attributes`, which only the span records.
+    `route` says which read this is: the `link` route reads the attachment's sharing link, any other its `content_url`.
+    The request is counted with `attributes`; the service's error code goes in `span_attributes`, which only the span
+    records.
     """
     actor = credential.actor if credential else None
     token: Optional[str] = None
@@ -918,6 +919,7 @@ async def _open_graph_file_stream(
 
     base_url_root = (credential.base_url_root if credential else None) or "https://graph.microsoft.com"
     url = build_drive_item_content_url(sharing_url, base_url_root)
+    is_link = route == APP_FILES_DOWNLOAD_ROUTES.link
     source_url = url.replace(encode_sharing_url(sharing_url), "u!redacted") if is_link else url
     logger.debug(f"resolving bytes through Graph /shares as '{actor}'")
 
@@ -952,7 +954,7 @@ async def _open_graph_file_stream(
                     # developer can read it, so it is carried rather than dropped.
                     body = await _read_error_body(response)
                     details = _service_text_of(body, sharing_url, str(response.url))
-                    error_code = _extract_service_error_code(body)
+                    error_code = _graph_error_code_of(body)
                     attributes[APP_ATTRIBUTE_NAMES.files_download_error_reason] = (
                         APP_FILES_DOWNLOAD_ERROR_REASONS.refused
                     )
@@ -978,7 +980,7 @@ async def _open_graph_file_stream(
                     body = await _read_error_body(response)
                     retry_after = _retry_after_of(response)
                     reason = _download_reason_of(response.status_code, retry_after)
-                    error_code = _extract_service_error_code(body)
+                    error_code = _graph_error_code_of(body)
                     attributes[APP_ATTRIBUTE_NAMES.files_download_error_reason] = _download_reason_attribute(reason)
                     if error_code:
                         span_attributes[APP_ATTRIBUTE_NAMES.files_download_error_code] = error_code
@@ -1149,6 +1151,15 @@ def _service_text_of(raw: Optional[str], read_url: str, answered_url: str) -> Op
         address = re.compile(rf"https?:\\?/\\?/{re.escape(host)}[^\s\"<>]*", re.IGNORECASE)
         redacted = address.sub("redacted", redacted)
     return redacted
+
+
+_GRAPH_ERROR_CODE = re.compile(r"[A-Za-z0-9._-]{1,64}")
+
+
+def _graph_error_code_of(raw: Optional[str]) -> Optional[str]:
+    """The `error.code` from a Graph error envelope when it is an identifier, such as `accessDenied`, or `None`."""
+    code = _extract_service_error_code(raw)
+    return code if code and _GRAPH_ERROR_CODE.fullmatch(code) else None
 
 
 def _extract_service_error_code(raw: Optional[str]) -> Optional[str]:

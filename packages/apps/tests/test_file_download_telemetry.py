@@ -1434,6 +1434,38 @@ class TestAnAgenticUserRead:
         assert dict(span.attributes or {}) == attributes
         assert points(telemetry, DOWNLOAD_COUNTER) == [(attributes, 1)]
 
+    async def test_drops_a_graph_error_code_that_isnt_an_identifier(self, telemetry, caplog):
+        bad_code = "u!c2VjcmV0\nforged"
+        storage = Storage(403, headers=JSON_TYPE, body=json.dumps({"error": {"code": bad_code, "message": "no"}}))
+
+        error = await read_as_agentic_user(storage)
+
+        assert isinstance(error, FileAccessError)
+        assert isinstance(error.__cause__, FileAccessError)
+        assert (error.error_code, error.__cause__.error_code) == (None, None)
+        assert "u!c2VjcmV0" not in str(error) and "\n" not in str(error)
+        assert str(error).endswith("The file's sharing link was also tried and failed (status 403); see __cause__.")
+        assert logged_warnings(caplog) == [
+            "the file's sharing link couldn't be read (status 403), so the SDK is reading its content_url on the "
+            "developer's behalf"
+        ]
+        [span] = finished(telemetry, DOWNLOAD_SPAN)
+        assert "files.download.error_code" not in dict(span.attributes or {})
+
+    @pytest.mark.parametrize("length,kept", [(64, True), (65, False)], ids=["64 characters", "65 characters"])
+    async def test_keeps_a_graph_error_code_of_up_to_64_characters(self, telemetry, caplog, length, kept):
+        code = "a" * length
+        storage = Storage(403, headers=JSON_TYPE, body=json.dumps({"error": {"code": code, "message": "no"}}))
+
+        error = await read_as_agentic_user(storage)
+
+        assert isinstance(error, FileAccessError)
+        assert error.error_code == (code if kept else None)
+        assert (f"code {code}" in str(error)) is kept
+        assert (f"code {code}" in logged_warnings(caplog)[0]) is kept
+        [span] = finished(telemetry, DOWNLOAD_SPAN)
+        assert ("files.download.error_code" in dict(span.attributes or {})) is kept
+
     async def test_records_the_link_route_on_a_link_read(self, telemetry):
         assert await read_as_agentic_user(Storage()) is None
 
