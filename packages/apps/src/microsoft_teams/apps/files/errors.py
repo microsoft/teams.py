@@ -67,8 +67,9 @@ class FileScopeNotSupportedError(FileError):
     Raised when file bytes are requested for a conversation scope whose download path is not implemented.
 
     `personal` (1:1) files download through either route. In `groupChat` and `channel` the platform delivers file
-    attachments only to an agentic user, and they download only through Graph at this time. `list()` would still surface
-    a pre-authorized `download_url`, but `download()`/`stream()` raises, as it does for any other scope.
+    attachments only to an agentic user, and they download only through Graph at this time. On a turn that isn't an
+    agentic user's, `list()` would still surface a pre-authorized `download_url`, but `download()`/`stream()` raises, as
+    it does for any other scope.
     """
 
     scope: ConversationType

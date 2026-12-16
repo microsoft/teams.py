@@ -31,8 +31,12 @@ def select_files_credential(
 
     # Only the actor and how its token is fetched vary. Building the rest here means a new actor is one arm rather
     # than a third copy of the whole credential, and cannot silently omit the host root.
-    def _as(actor: FileActor, token: Callable[[], Awaitable[Optional[str]]]) -> GraphCredential:
-        return GraphCredential(actor=actor, token=token, base_url_root=graph_base_url_root)
+    def _as(
+        actor: FileActor, token: Callable[[], Awaitable[Optional[str]]], agentic_app_instance: bool = False
+    ) -> GraphCredential:
+        return GraphCredential(
+            actor=actor, token=token, base_url_root=graph_base_url_root, agentic_app_instance=agentic_app_instance
+        )
 
     if agentic_identity is not None:
         identity = agentic_identity
@@ -41,7 +45,7 @@ def select_files_credential(
             token = await get_agentic_graph_token(identity)
             return str(token) if token else None
 
-        return _as("agentic_user", agentic_token)
+        return _as("agentic_user", agentic_token, agentic_app_instance=not identity.agentic_user_id)
 
     async def app_token() -> Optional[str]:
         token = await get_app_graph_token()

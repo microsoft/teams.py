@@ -88,6 +88,26 @@ class TestSelectFilesCredential:
         get_agentic.assert_awaited_once_with(AGENTIC)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("agentic_user_id", [None, ""])
+    async def test_marks_an_agentic_identity_with_no_agentic_user_id_as_an_agentic_app_instance(
+        self, agentic_user_id: Optional[str]
+    ):
+        instance = AgenticIdentity(
+            agentic_app_blueprint_id="blueprint-1", agentic_app_id="agentic-app-1", agentic_user_id=agentic_user_id
+        )
+
+        credential, _, _ = _selector(agentic_identity=instance)
+
+        assert credential.actor == "agentic_user"
+        assert credential.agentic_app_instance is True
+
+    @pytest.mark.asyncio
+    async def test_does_not_mark_an_agentic_identity_with_an_agentic_user_id_as_an_agentic_app_instance(self):
+        credential, _, _ = _selector(agentic_identity=AGENTIC)
+
+        assert credential.agentic_app_instance is False
+
+    @pytest.mark.asyncio
     async def test_carries_the_graph_host_root_for_both_actors(self):
         # Keeping the token and its destination on one object removes the failure mode where a new code path wires one
         # through and forgets the other.

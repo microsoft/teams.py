@@ -203,27 +203,37 @@ class FilesAccessor:
         content_url = attachment.content_url
         name = attachment.name
 
-        # `download_url` is fetched directly. A `content_url` without one is the agentic user case and resolves
-        # through Graph, only where `is_graph_route_open` allows: the dispatcher applies the same check, so a handle
-        # surfaced here cannot then fail at `download()` on scope. The `download_url` branch keeps its existing scope
-        # behavior.
-        # The Agentic User shape: `content` that parsed and declares no `download_url` at all. Content that failed to
-        # parse, or that declares a `download_url` too malformed to use, is a broken attachment rather than an agentic
-        # one. Both are excluded from the Graph route because both were skipped before it existed, and resolving one
-        # would spend a Graph credential on a payload the SDK has already judged untrustworthy.
+        # On an agentic user's turn a file is read through Graph via its `content_url`,
+        # so it is listed whether or not it has a `download_url`.
+        # Otherwise `download_url` is fetched directly, and a `content_url` without one resolves through Graph, only
+        # where `is_graph_route_open` allows: the dispatcher applies the same check, so a handle surfaced here cannot
+        # then fail at `download()` on scope. The `download_url` branch keeps its existing scope behavior.
+        # On a turn that isn't an agentic user's, the Graph route takes only this shape: `content` that parsed and
+        # declares no `download_url` at all. Content that failed to parse, or that declares a `download_url` too
+        # malformed to use, is a broken attachment. Both are excluded from the Graph route because both were skipped
+        # before it existed, and resolving one would spend a Graph credential on a payload the SDK has already judged
+        # untrustworthy.
         raw_content: object = attachment.content
         declares_download_url = isinstance(raw_content, dict) and "downloadUrl" in cast("dict[str, Any]", raw_content)
         is_agentic_shape = content is not None and not declares_download_url
 
         actor = self._credential.actor if self._credential else None
         has_locator = bool(download_url or content_url)
-        can_fetch = bool(download_url) or (is_graph_route_open(scope, actor) and is_agentic_shape and bool(content_url))
+        agentic_user_turn = actor == "agentic_user" and not (self._credential and self._credential.agentic_app_instance)
+        if agentic_user_turn:
+            can_fetch = content is not None and bool(content_url) and is_graph_route_open(scope, actor)
+        else:
+            can_fetch = bool(download_url) or (
+                is_graph_route_open(scope, actor) and is_agentic_shape and bool(content_url)
+            )
 
         if not can_fetch or not name:
             # Split by cause: a malformed attachment is a real defect, while an out-of-scope file is expected noise.
             if not name or not has_locator:
                 missing = "name" if not name else "a download or content URL"
                 logger.warning(f"skipping file.download.info attachment at index {index}; missing {missing}")
+            elif agentic_user_turn and not content_url:
+                logger.debug(f"skipping file.download.info attachment at index {index}; it has no content URL")
             else:
                 logger.debug(
                     f"skipping file.download.info attachment at index {index}; "
