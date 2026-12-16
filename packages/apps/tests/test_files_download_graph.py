@@ -584,6 +584,22 @@ class TestRedirects:
         assert len(rec.calls) == 2
         assert rec.auth_of(1) == f"Bearer {AGENTIC_JWT}"
 
+    @pytest.mark.asyncio
+    async def test_keeps_the_token_and_prefer_on_a_redirect_to_another_graph_url(self):
+        rec = _RedirectRecorder("https://graph.microsoft.com/v1.0/drives/d/items/i/content")
+
+        async with open_file_stream(
+            _target(content_url=CONTENT_URL), client=rec.client(), credential=_credential("agentic_user", AGENTIC_JWT)
+        ) as opened:
+            body = b"".join([chunk async for chunk in opened.chunks])
+
+        assert len(rec.calls) == 2
+        assert str(rec.calls[0].url).startswith("https://graph.microsoft.com/v1.0/shares/")
+        assert str(rec.calls[1].url) == "https://graph.microsoft.com/v1.0/drives/d/items/i/content"
+        assert rec.auth_of(1) == f"Bearer {AGENTIC_JWT}"
+        assert rec.calls[1].headers.get_list("prefer") == ["useGraphUrl"]
+        assert body == b"bytes"
+
 
 class TestRedirectHeaders:
     @pytest.mark.asyncio
