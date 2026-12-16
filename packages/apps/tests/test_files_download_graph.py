@@ -652,7 +652,7 @@ class TestAgenticUsersTurn:
         sharepoint_token.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_asks_graph_to_return_the_bytes_directly_in_a_prefer_header(self):
+    async def test_sends_a_prefer_header_on_an_agentic_users_graph_read(self):
         rec = _Recorder([200])
 
         async with open_file_stream(
