@@ -1867,6 +1867,26 @@ class TestGraphsTextOnAnAgenticUserRead:
         assert err.value.details == "accessDenied: The Web application at redacted could not be found."
 
     @pytest.mark.asyncio
+    async def test_replaces_the_address_of_the_host_graph_redirected_to(self):
+        hop = "https://contoso-files.sharepoint.com/_layouts/15/download.aspx?UniqueId=1&tempauth=v1.secret"
+
+        def respond(request: httpx2.Request) -> httpx2.Response:
+            if request.url.host == "graph.microsoft.com":
+                return httpx2.Response(302, headers={"location": hop})
+            return _graph_error(401, "unauthenticated", f"The request to {hop} was refused.")
+
+        with pytest.raises(FileAccessError) as err:
+            async with open_file_stream(
+                _target(content_url=CONTENT_URL),
+                client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
+                credential=_credential("agentic_user", AGENTIC_JWT),
+            ):
+                pass
+
+        assert err.value.details == "unauthenticated: The request to redacted was refused."
+        assert "v1.secret" not in str(err.value)
+
+    @pytest.mark.asyncio
     async def test_replaces_the_content_url_in_the_fallbacks_text(self):
         client, _ = _link_then_content_url(
             _graph_error(404, "itemNotFound"),

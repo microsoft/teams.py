@@ -466,13 +466,16 @@ def _require_public_graph() -> None:
 
 
 class _RecordingInterceptor(Interceptor):
-    """Records the host of each request the app's HTTP client sends."""
+    """Records the host of each request the app's HTTP client sends, and how many were Graph `/shares` reads."""
 
     def __init__(self) -> None:
         self.hosts: list[str] = []
+        self.share_reads = 0
 
     def request(self, ctx: InterceptorRequestContext) -> None:
         self.hosts.append(ctx.request.url.host)
+        if ctx.request.url.host == "graph.microsoft.com" and ctx.request.url.path.startswith("/v1.0/shares/"):
+            self.share_reads += 1
 
 
 def _unsigned_jwt(claims: dict[str, str]) -> str:
@@ -490,6 +493,7 @@ class _TurnOutcome:
     byte_count: Optional[int] = None
     read_through_shares: Optional[bool] = None
     read_content_url: Optional[bool] = None
+    share_reads: int = 0
     matches_seeded_bytes: Optional[bool] = None
     error_type: Optional[type[Exception]] = None
     actor: Optional[str] = None
@@ -561,6 +565,7 @@ async def _run_turn(
     # A fake inbound token. The app's HTTP route validates the real one before it makes this call.
     activity_token = JsonWebToken(value=_unsigned_jwt({"serviceurl": TURN_SERVICE_URL, "tid": TENANT_ID}))
     await app.activity_processor.process_activity(app.plugins, ActivityEvent(body=turn, token=activity_token))
+    outcome.share_reads = recorder.share_reads
     return outcome, recorder.hosts
 
 
@@ -684,7 +689,7 @@ class TestFilesAgentic:
             assert outcome.matches_seeded_bytes is True
 
         # The link read, then the `contentUrl` read; the source is the `contentUrl` read's, not the link's.
-        assert hosts.count("graph.microsoft.com") == 2
+        assert outcome.share_reads == 2
         assert outcome.read_content_url is True
         assert "files.invalid" not in hosts
 

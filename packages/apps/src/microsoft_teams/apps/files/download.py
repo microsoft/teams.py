@@ -114,6 +114,7 @@ class _FileRequestLogFilter(logging.Filter):
     Drops the records the `httpx2`, `httpcore2.http11` and `httpcore2.http2` loggers write in the task sending a file
     request, while it sends.
     Records from other tasks, including tasks and threads started during the send, pass through.
+    A request an interceptor makes inline in the sending task is dropped too.
     """
 
     def filter(self, record: logging.LogRecord) -> bool:
@@ -950,7 +951,7 @@ async def _open_graph_file_stream(
                     # exist are all 403, differing only in message text. The SDK cannot branch on that, but the
                     # developer can read it, so it is carried rather than dropped.
                     body = await _read_error_body(response)
-                    details = _service_text_of(body, sharing_url)
+                    details = _service_text_of(body, sharing_url, str(response.url))
                     error_code = _extract_service_error_code(body)
                     attributes[APP_ATTRIBUTE_NAMES.files_download_error_reason] = (
                         APP_FILES_DOWNLOAD_ERROR_REASONS.refused
@@ -986,7 +987,7 @@ async def _open_graph_file_stream(
                         response.status_code,
                         error_code=error_code,
                         retry_after=retry_after,
-                        details=_service_text_of(body, sharing_url),
+                        details=_service_text_of(body, sharing_url, str(response.url)),
                     )
             finally:
                 record_files_download_request(attributes)
@@ -1124,28 +1125,30 @@ def _extract_service_error(raw: Optional[str]) -> Optional[str]:
     return _truncate(raw)
 
 
-def _service_text_of(raw: Optional[str], read_url: str) -> Optional[str]:
+def _service_text_of(raw: Optional[str], read_url: str, answered_url: str) -> Optional[str]:
     """
     The service's text from an error body.
-    Any address on the read URL's host and any encoded sharing link are replaced by `redacted`.
+    Any address on the read URL's host or on the host that answered, and any encoded sharing link, are replaced by
+    `redacted`.
     """
     text = _extract_service_error(raw)
     if not text:
         return text
 
-    encoded = re.sub(r"u![A-Za-z0-9_-]+", "redacted", text)
-    try:
-        host = urlsplit(read_url).hostname
-    except ValueError:
-        host = None
-    if not host:
-        return encoded
-    if ":" in host:
-        host = f"[{host}]"
-
-    # A slash may arrive JSON-escaped when the body was too long to parse.
-    address = re.compile(rf"https?:\\?/\\?/{re.escape(host)}[^\s\"<>]*", re.IGNORECASE)
-    return address.sub("redacted", encoded)
+    redacted = re.sub(r"u![A-Za-z0-9_-]+", "redacted", text)
+    for url in (read_url, answered_url):
+        try:
+            host = urlsplit(url).hostname
+        except ValueError:
+            host = None
+        if not host:
+            continue
+        if ":" in host:
+            host = f"[{host}]"
+        # A slash may arrive JSON-escaped when the body was too long to parse.
+        address = re.compile(rf"https?:\\?/\\?/{re.escape(host)}[^\s\"<>]*", re.IGNORECASE)
+        redacted = address.sub("redacted", redacted)
+    return redacted
 
 
 def _extract_service_error_code(raw: Optional[str]) -> Optional[str]:
