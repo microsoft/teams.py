@@ -8,6 +8,7 @@ Licensed under the MIT License.
 import logging
 from typing import Optional
 
+import httpx2
 import pytest
 from microsoft_teams.api import (
     FILE_DOWNLOAD_INFO_CONTENT_TYPE,
@@ -16,8 +17,9 @@ from microsoft_teams.api import (
     ConversationAccount,
     MessageActivity,
 )
-from microsoft_teams.apps.files import FileActor, FilesAccessor
+from microsoft_teams.apps.files import FileActor, FileCredentialError, FilesAccessor
 from microsoft_teams.apps.files.download import GraphCredential
+from microsoft_teams.apps.files_credential import select_files_credential
 
 CONTENT_URL = "https://contoso.sharepoint.com/personal/a/Documents/report.pdf"
 DOWNLOAD_URL = "https://contoso.sharepoint.com/personal/a/_layouts/15/download.aspx?UniqueId=1&tempauth=abc"
@@ -250,3 +252,59 @@ class TestFilesAccessorOnAnAgenticAppInstanceTurn:
 
         assert len(files) == 1
         assert files[0].name == "report.pdf"
+
+
+def _recipient_credential(recipient: Account) -> GraphCredential:
+    async def no_token() -> None:
+        return None
+
+    async def no_agentic_token(_identity: object) -> None:
+        return None
+
+    return select_files_credential(
+        recipient=recipient,
+        graph_base_url_root=None,
+        get_app_graph_token=no_token,
+        get_agentic_graph_token=no_agentic_token,
+    )
+
+
+class TestFilesAccessorForARoleOnlyAgenticUserRecipient:
+    @pytest.mark.asyncio
+    async def test_lists_attachments_the_same_as_for_an_agentic_user_id(self):
+        attachments = [
+            _agentic_attachment(name="both.pdf", content={"downloadUrl": DOWNLOAD_URL, "fileType": "pdf"}),
+            _agentic_attachment(name="download.pdf", content_url=None, content={"downloadUrl": DOWNLOAD_URL}),
+            _agentic_attachment(name="content.pdf"),
+        ]
+        role_only = _recipient_credential(Account(id="agent-id", role="agenticUser"))
+        with_id = _recipient_credential(
+            Account(id="agent-id", agentic_app_id="agentic-app-1", agentic_user_id="agentic-user-1")
+        )
+
+        role_only_names = [f.name for f in await FilesAccessor(_activity(attachments), credential=role_only).list()]
+        with_id_names = [f.name for f in await FilesAccessor(_activity(attachments), credential=with_id).list()]
+
+        assert role_only_names == with_id_names == ["both.pdf", "content.pdf"]
+
+    @pytest.mark.asyncio
+    async def test_fails_with_a_credential_error_before_any_request(self):
+        calls: list[httpx2.Request] = []
+
+        def handler(request: httpx2.Request) -> httpx2.Response:
+            calls.append(request)
+            return httpx2.Response(200, content=b"bytes")
+
+        attachment = _agentic_attachment(content={"downloadUrl": DOWNLOAD_URL, "fileType": "pdf"})
+        accessor = FilesAccessor(
+            _activity([attachment]),
+            client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+            credential=_recipient_credential(Account(id="agent-id", role="agenticUser")),
+        )
+        files = await accessor.list()
+
+        with pytest.raises(FileCredentialError) as err:
+            await files[0].download()
+
+        assert err.value.cause == "agentic user recipient has no agentic app ID or agentic user ID"
+        assert calls == []

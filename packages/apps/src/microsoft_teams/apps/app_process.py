@@ -168,7 +168,7 @@ class ActivityProcessor:
         # An Agentic User reads as itself. An app-only token sees what the app may read tenant-wide, a different set
         # from what was shared with the agent, so it would 403 on exactly the files the agent was given.
         files_credential = select_files_credential(
-            agentic_identity=activity.recipient.agentic_identity,
+            recipient=activity.recipient,
             graph_base_url_root=self.graph_base_url_root,
             get_app_graph_token=lambda: self.get_app_graph_token(tenant_id),
             get_agentic_graph_token=lambda identity: self.get_agentic_graph_token(identity, tenant_id),
