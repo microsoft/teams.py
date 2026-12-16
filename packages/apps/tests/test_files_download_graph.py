@@ -22,6 +22,7 @@ from microsoft_teams.apps.files.download import (
     GraphCredential,
     SharePointCredential,
     UnexpectedActivityError,
+    collect_stream,
     open_file_stream,
 )
 from microsoft_teams.apps.files.errors import (
@@ -1355,3 +1356,262 @@ class TestReadingTheSharingLink:
         assert body == b"bytes"
         assert len(rec.calls) == 1
         assert source_url == (REDACTED_SOURCE_URL if download_url else _shares_url(CONTENT_URL))
+
+
+def _link_then_content_url(link: httpx2.Response, content_url: "httpx2.Response | Exception"):
+    """A transport that answers the link read with `link` and the `content_url` read with `content_url`."""
+    calls: List[httpx2.Request] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        calls.append(request)
+        if encode_sharing_url(LINK) in str(request.url):
+            return link
+        if isinstance(content_url, Exception):
+            raise content_url
+        return content_url
+
+    return httpx2.AsyncClient(transport=httpx2.MockTransport(respond)), calls
+
+
+def _graph_error(status: int, code: str, message: str = "Graph said no.") -> httpx2.Response:
+    return httpx2.Response(status, json={"error": {"code": code, "message": message}})
+
+
+async def _read_link(client: httpx2.AsyncClient) -> str:
+    async with open_file_stream(
+        _target(download_url=LINK, content_url=CONTENT_URL),
+        client=client,
+        credential=_credential("agentic_user", AGENTIC_JWT),
+    ) as opened:
+        await collect_stream(opened.chunks)
+        return opened.source_url
+
+
+class TestFallingBackToTheContentUrl:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status,code", [(400, "invalidRequest"), (403, "accessDenied"), (404, "itemNotFound")])
+    async def test_reads_the_content_url_once_after_a_failed_link_read_and_warns_once(
+        self, status: int, code: str, caplog: pytest.LogCaptureFixture
+    ):
+        client, calls = _link_then_content_url(_graph_error(status, code), httpx2.Response(200, content=b"bytes"))
+
+        source_url = await _read_link(client)
+
+        assert [str(call.url) for call in calls] == [_shares_url(LINK), _shares_url(CONTENT_URL)]
+        assert calls[1].headers.get_list("prefer") == ["redeemSharingLink, useGraphUrl"]
+        assert source_url == _shares_url(CONTENT_URL)
+        warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+        assert warnings == [
+            f"the file's sharing link couldn't be read (status {status}, code {code}), so the SDK is reading its "
+            "content_url on the developer's behalf"
+        ]
+        assert LINK not in warnings[0] and CONTENT_URL not in warnings[0] and "u!" not in warnings[0]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "status,error_type", [(400, FileDownloadError), (403, FileAccessError), (404, FileDownloadError)]
+    )
+    async def test_raises_the_content_url_error_with_the_link_error_as_its_cause_when_both_fail(
+        self, status: int, error_type: type
+    ):
+        client, _ = _link_then_content_url(
+            _graph_error(status, "linkCode"), _graph_error(403, "accessDenied", "Graph says 403.")
+        )
+
+        with pytest.raises(FileAccessError) as err:
+            await _read_link(client)
+
+        assert (err.value.status, err.value.details) == (403, "accessDenied: Graph says 403.")
+        assert str(err.value).endswith(
+            "(service said: accessDenied: Graph says 403.). The file's sharing link was also tried and failed "
+            f"(status {status}, code linkCode); see __cause__."
+        )
+        assert isinstance(err.value.__cause__, error_type)
+        assert (err.value.__cause__.status, err.value.__cause__.error_code) == (status, "linkCode")
+
+    @pytest.mark.asyncio
+    async def test_adds_no_second_period_when_the_content_url_error_ends_a_sentence(self):
+        client, _ = _link_then_content_url(_graph_error(403, "linkCode"), httpx2.Response(404))
+
+        with pytest.raises(FileDownloadError) as err:
+            await _read_link(client)
+
+        assert str(err.value).endswith(
+            "It may have been deleted or moved. The file's sharing link was also tried and failed "
+            "(status 403, code linkCode); see __cause__."
+        )
+
+    @pytest.mark.asyncio
+    async def test_keeps_the_content_url_errors_own_type_and_retry_advice(self):
+        throttled = httpx2.Response(
+            429, headers={"retry-after": "30"}, json={"error": {"code": "activityLimitReached", "message": "Slow."}}
+        )
+        client, _ = _link_then_content_url(_graph_error(404, "itemNotFound"), throttled)
+
+        with pytest.raises(FileDownloadError) as err:
+            await _read_link(client)
+
+        assert (err.value.reason, err.value.status, err.value.retry_after) == ("throttled", 429, "30")
+        assert isinstance(err.value.__cause__, FileDownloadError)
+        assert (err.value.__cause__.reason, err.value.__cause__.status) == ("not_found", 404)
+
+    @pytest.mark.asyncio
+    async def test_leaves_the_code_out_of_the_suffix_when_the_link_read_had_none(self):
+        client, _ = _link_then_content_url(httpx2.Response(403, text="no"), _graph_error(403, "accessDenied"))
+
+        with pytest.raises(FileAccessError) as err:
+            await _read_link(client)
+
+        assert str(err.value).endswith("The file's sharing link was also tried and failed (status 403); see __cause__.")
+
+    @pytest.mark.asyncio
+    async def test_raises_the_fallbacks_token_failure_unchanged(self):
+        client, calls = _link_then_content_url(
+            _graph_error(403, "accessDenied"), httpx2.Response(200, content=b"bytes")
+        )
+        tokens = iter([AGENTIC_JWT])
+
+        async def first_token_only() -> Optional[str]:
+            token = next(tokens, None)
+            if token is None:
+                raise RuntimeError("AADSTS700016: no such app")
+            return token
+
+        with pytest.raises(FileCredentialError) as err:
+            async with open_file_stream(
+                _target(download_url=LINK, content_url=CONTENT_URL),
+                client=client,
+                credential=GraphCredential(actor="agentic_user", token=first_token_only),
+            ):
+                pass
+
+        assert str(err.value) == (
+            "cannot fetch file bytes through Graph: the agentic user's token could not be acquired "
+            "(AADSTS700016: no such app)"
+        )
+        assert err.value.__cause__ is None
+        assert len(calls) == 1
+
+    @pytest.mark.asyncio
+    async def test_raises_the_content_url_reads_own_error_unchanged_when_it_gets_no_response(self):
+        failure = httpx2.ConnectError("unreachable")
+        client, _ = _link_then_content_url(_graph_error(403, "accessDenied"), failure)
+
+        with pytest.raises(httpx2.ConnectError) as err:
+            await _read_link(client)
+
+        assert err.value is failure
+        assert str(err.value) == "unreachable"
+        assert err.value.__cause__ is None
+
+    @pytest.mark.asyncio
+    async def test_raises_the_content_url_reads_own_error_unchanged_when_it_is_refused_a_redirect(self):
+        refused = httpx2.Response(302, headers={"location": "http://contoso.sharepoint.com/report.pdf"})
+        client, _ = _link_then_content_url(_graph_error(403, "accessDenied"), refused)
+
+        with pytest.raises(RuntimeError) as err:
+            await _read_link(client)
+
+        assert str(err.value) == (
+            "cannot download file: a redirect destination must use https, got 'http://contoso.sharepoint.com'. "
+            "The file's bytes would cross that hop in the clear."
+        )
+        assert err.value.__cause__ is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "link",
+        [
+            _graph_error(401, "unauthenticated"),
+            _graph_error(429, "activityLimitReached"),
+            _graph_error(500, "generalException"),
+            _graph_error(409, "conflict"),
+        ],
+        ids=["401", "429", "500", "409"],
+    )
+    async def test_does_not_fall_back_on_another_link_failure(
+        self, link: httpx2.Response, caplog: pytest.LogCaptureFixture
+    ):
+        client, calls = _link_then_content_url(link, httpx2.Response(200, content=b"bytes"))
+
+        with pytest.raises((FileAccessError, FileDownloadError)):
+            await _read_link(client)
+
+        assert len(calls) == 1
+        assert [r for r in caplog.records if r.levelname == "WARNING"] == []
+
+    @pytest.mark.asyncio
+    async def test_does_not_fall_back_when_the_link_read_gets_no_response(self, caplog: pytest.LogCaptureFixture):
+        def respond(request: httpx2.Request) -> httpx2.Response:
+            raise httpx2.ConnectError("unreachable")
+
+        client = httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
+
+        with pytest.raises(httpx2.ConnectError):
+            await _read_link(client)
+
+        assert [r for r in caplog.records if r.levelname == "WARNING"] == []
+
+    @pytest.mark.asyncio
+    async def test_surfaces_a_cancel_while_the_links_error_body_is_read_without_falling_back(
+        self, caplog: pytest.LogCaptureFixture
+    ):
+        reading = asyncio.Event()
+        calls: List[httpx2.Request] = []
+
+        async def stalled() -> AsyncIterator[bytes]:
+            reading.set()
+            await asyncio.Event().wait()
+            yield b""
+
+        def respond(request: httpx2.Request) -> httpx2.Response:
+            calls.append(request)
+            return httpx2.Response(403, headers={"content-type": "application/json"}, content=stalled())
+
+        task = asyncio.create_task(_read_link(httpx2.AsyncClient(transport=httpx2.MockTransport(respond))))
+        await reading.wait()
+        task.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert len(calls) == 1
+        assert [r for r in caplog.records if r.levelname == "WARNING"] == []
+
+    @pytest.mark.asyncio
+    async def test_surfaces_a_cancel_during_the_content_url_read_as_itself(self):
+        in_fallback = asyncio.Event()
+
+        async def respond(request: httpx2.Request) -> httpx2.Response:
+            if encode_sharing_url(LINK) in str(request.url):
+                return _graph_error(403, "accessDenied")
+            in_fallback.set()
+            await asyncio.Event().wait()
+            return httpx2.Response(200)
+
+        task = asyncio.create_task(_read_link(httpx2.AsyncClient(transport=httpx2.MockTransport(respond))))
+        await asyncio.wait_for(in_fallback.wait(), 5)
+        task.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    @pytest.mark.asyncio
+    async def test_releases_the_link_response_before_the_content_url_request(self):
+        closed: List[bool] = []
+
+        class _Body(httpx2.AsyncByteStream):
+            async def __aiter__(self) -> AsyncIterator[bytes]:
+                while True:
+                    yield b"x" * 1024
+
+            async def aclose(self) -> None:
+                closed.append(True)
+
+        def respond(request: httpx2.Request) -> httpx2.Response:
+            if encode_sharing_url(LINK) in str(request.url):
+                return httpx2.Response(403, headers={"content-type": "application/json"}, stream=_Body())
+            assert closed == [True]
+            return httpx2.Response(200, content=b"bytes")
+
+        await _read_link(httpx2.AsyncClient(transport=httpx2.MockTransport(respond)))
+        assert closed == [True]

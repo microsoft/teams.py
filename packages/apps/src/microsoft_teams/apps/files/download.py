@@ -451,11 +451,7 @@ async def _open_agentic_file_stream(
     link = (target.download_url or "").strip(_ASCII_WHITESPACE)
     is_link = not tenant_id and link.lower().startswith("https://")
 
-    attributes: dict[str, AttributeValue] = {
-        APP_ATTRIBUTE_NAMES.files_download_route: (
-            APP_FILES_DOWNLOAD_ROUTES.link if is_link else APP_FILES_DOWNLOAD_ROUTES.content_url
-        )
-    }
+    content_url = target.content_url
 
     async with AsyncExitStack() as stack:
         with get_tracer().start_as_current_span(
@@ -464,27 +460,86 @@ async def _open_agentic_file_stream(
             record_exception=False,
             set_status_on_exception=False,
         ) as span:
-            try:
-                opened = await stack.enter_async_context(
-                    _open_graph_file_stream(
-                        target,
-                        link if is_link else target.content_url,
-                        client=client,
-                        credential=credential,
-                        is_link=is_link,
-                        span=span,
-                        attributes=attributes,
+            # The span describes the read that produced the result.
+            outcome: dict[str, AttributeValue] = {}
+
+            async def read(sharing_url: str, route: str, is_link: bool) -> OpenedFileStream:
+                attributes: dict[str, AttributeValue] = {APP_ATTRIBUTE_NAMES.files_download_route: route}
+                span_attributes: dict[str, AttributeValue] = {}
+                try:
+                    return await stack.enter_async_context(
+                        _open_graph_file_stream(
+                            target,
+                            sharing_url,
+                            client=client,
+                            credential=credential,
+                            is_link=is_link,
+                            attributes=attributes,
+                            span_attributes=span_attributes,
+                        )
                     )
-                )
+                finally:
+                    outcome.clear()
+                    outcome.update(attributes)
+                    outcome.update(span_attributes)
+
+            try:
+                if is_link:
+                    opened = await _read_link_falling_back_to_content_url(read, link, content_url, outcome)
+                else:
+                    opened = await read(content_url, APP_FILES_DOWNLOAD_ROUTES.content_url, False)
             except BaseException:
                 # Set without a description; the span records the route, status, error reason and error code.
                 span.set_status(Status(StatusCode.ERROR))
                 raise
             finally:
-                span.set_attributes(attributes)
+                span.set_attributes(outcome)
 
         # The span ends here, so it covers the request but not the caller reading the bytes.
         yield opened
+
+
+async def _read_link_falling_back_to_content_url(
+    read: Callable[[str, str, bool], Awaitable[OpenedFileStream]],
+    link: str,
+    content_url: str,
+    outcome: dict[str, AttributeValue],
+) -> OpenedFileStream:
+    """
+    Read a file by its sharing link, and when the link read gets a 400, 403 or 404, by its `content_url` once.
+
+    When both reads fail with a status, the `content_url` read's error is raised, with the link read's error as its
+    cause.
+    """
+    try:
+        return await read(link, APP_FILES_DOWNLOAD_ROUTES.link, True)
+    except (FileAccessError, FileDownloadError) as error:
+        # Only a 403, or a 400 or 404, falls back to `content_url`.
+        if not (error.status == 403 if isinstance(error, FileAccessError) else error.status in (400, 404)):
+            raise
+        link_error = error
+
+    # Read outside the `except` block, so the `content_url` read's error doesn't chain to the link error twice.
+    answer = (
+        f"status {link_error.status}, code {link_error.error_code}"
+        if link_error.error_code
+        else f"status {link_error.status}"
+    )
+    logger.warning(
+        f"the file's sharing link couldn't be read ({answer}), so the SDK is reading its content_url on the "
+        "developer's behalf"
+    )
+    try:
+        return await read(content_url, APP_FILES_DOWNLOAD_ROUTES.fallback, False)
+    except (FileAccessError, FileDownloadError) as content_url_error:
+        message = content_url_error.args[0]
+        separator = " " if message.endswith(".") else ". "
+        content_url_error.args = (
+            f"{message}{separator}The file's sharing link was also tried and failed ({answer}); see __cause__.",
+        )
+        raise content_url_error from link_error
+    finally:
+        outcome[APP_ATTRIBUTE_NAMES.files_download_link_status] = link_error.status
 
 
 async def _send_following_https_redirects(http: httpx2.AsyncClient, request: httpx2.Request) -> httpx2.Response:
@@ -823,8 +878,8 @@ async def _open_graph_file_stream(
     client: Optional[httpx2.AsyncClient],
     credential: Optional[GraphCredential],
     is_link: bool,
-    span: Span,
     attributes: dict[str, AttributeValue],
+    span_attributes: dict[str, AttributeValue],
 ) -> AsyncGenerator[OpenedFileStream]:
     """
     Fetch bytes by resolving the item through Graph's `/shares` endpoint.
@@ -832,8 +887,8 @@ async def _open_graph_file_stream(
     Unlike a personal pre-authorized `download_url`, which is fetched without a token when none can be acquired, this is
     an ordinary authenticated Graph call and fails without a bearer token.
 
-    `is_link` says `sharing_url` is the attachment's sharing link rather than its `content_url`. Each request is
-    counted with `attributes`, which the caller also puts on `span`; the service's error code goes on `span` only.
+    `is_link` says `sharing_url` is the attachment's sharing link rather than its `content_url`. The request is
+    counted with `attributes`; the service's error code goes in `span_attributes`, which only the span records.
     """
     actor = credential.actor if credential else None
     token: Optional[str] = None
@@ -898,7 +953,7 @@ async def _open_graph_file_stream(
                         APP_FILES_DOWNLOAD_ERROR_REASONS.refused
                     )
                     if error_code:
-                        span.set_attribute(APP_ATTRIBUTE_NAMES.files_download_error_code, error_code)
+                        span_attributes[APP_ATTRIBUTE_NAMES.files_download_error_code] = error_code
                     if response.status_code == 401 and _origin_of(str(response.url)) != _origin_of(url):
                         # Graph redirected the read, and the host it redirected to refused it.
                         raise FileAccessError(
@@ -922,7 +977,7 @@ async def _open_graph_file_stream(
                     error_code = _extract_service_error_code(body)
                     attributes[APP_ATTRIBUTE_NAMES.files_download_error_reason] = _download_reason_attribute(reason)
                     if error_code:
-                        span.set_attribute(APP_ATTRIBUTE_NAMES.files_download_error_code, error_code)
+                        span_attributes[APP_ATTRIBUTE_NAMES.files_download_error_code] = error_code
                     raise FileDownloadError(
                         reason,
                         response.status_code,

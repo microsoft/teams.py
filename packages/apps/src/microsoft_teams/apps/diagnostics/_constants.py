@@ -45,11 +45,16 @@ class _AppAttributeNames:
     files_download_error_code: str = "files.download.error_code"
     files_download_error_reason: str = "files.download.error_reason"
     files_download_no_token_reason: str = "files.download.no_token_reason"
+    files_download_link_status: str = "files.download.link_status"
+    """
+    The link read's status, when a failed link read fell back to the file's `content_url`.
+    On the span only.
+    """
     files_download_route: str = "files.download.route"
     """
     On an agentic user's turn: on the span, which read produced the result; on the counter, which read the request
     was.
-    One of `link` or `content_url`.
+    One of `link`, `content_url`, or `fallback` after a failed link read.
     Not set on other reads.
     """
     files_download_stopped: str = "files.download.stopped"
@@ -159,10 +164,14 @@ class _AppFilesDownloadTokens:
 
 @dataclass(frozen=True)
 class _AppFilesDownloadRoutes:
-    """Which read produced an agentic user's file: its sharing link or its ``content_url``."""
+    """
+    Which read produced an agentic user's file: its sharing link, its ``content_url``, or its ``content_url`` after a
+    failed link read.
+    """
 
     link: str = "link"
     content_url: str = "content_url"
+    fallback: str = "fallback"
 
 
 @dataclass(frozen=True)

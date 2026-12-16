@@ -35,6 +35,7 @@ from microsoft_teams.apps.files.errors import (
     FileSharePointTokenError,
     FileUrlExpiredError,
 )
+from microsoft_teams.apps.files.graph_share import encode_sharing_url
 from microsoft_teams.apps.files_credential import select_sharepoint_credential
 from opentelemetry import trace
 from opentelemetry.sdk.metrics import MeterProvider
@@ -1435,19 +1436,19 @@ class TestAnAgenticUserRead:
         assert points(telemetry, DOWNLOAD_COUNTER) == [(attributes, 1)]
 
     async def test_records_the_error_code_on_the_span_only(self, telemetry):
-        error = await read_as_agentic_user(Storage(403, headers=JSON_TYPE, body=json_error("accessDenied")))
+        error = await read_as_agentic_user(Storage(401, headers=JSON_TYPE, body=json_error("unauthenticated")))
 
         assert isinstance(error, FileAccessError)
         attributes = {
             "files.download.route": "link",
-            "http.response.status_code": 403,
+            "http.response.status_code": 401,
             "files.download.error_reason": "refused",
         }
         [span] = finished(telemetry, DOWNLOAD_SPAN)
         assert summary(span) == {
             "kind": SpanKind.INTERNAL,
             "status": StatusCode.ERROR,
-            "attributes": {**attributes, "files.download.error_code": "accessDenied"},
+            "attributes": {**attributes, "files.download.error_code": "unauthenticated"},
             "events": [],
         }
         assert span.status.description is None
@@ -1469,9 +1470,78 @@ class TestAnAgenticUserRead:
         ]
 
     async def test_records_the_reason_for_a_status_other_than_401_or_403(self, telemetry):
-        error = await read_as_agentic_user(Storage(404, headers=JSON_TYPE, body=json_error("itemNotFound")))
+        error = await read_as_agentic_user(Storage(404, headers=JSON_TYPE, body=json_error("itemNotFound")), link=None)
 
         assert isinstance(error, FileDownloadError)
+        assert points(telemetry, DOWNLOAD_COUNTER) == [
+            (
+                {
+                    "files.download.route": "content_url",
+                    "http.response.status_code": 404,
+                    "files.download.error_reason": "not_found",
+                },
+                1,
+            )
+        ]
+
+    async def test_records_both_requests_and_the_links_status_when_it_falls_back(self, telemetry):
+        def respond(request: httpx2.Request) -> httpx2.Response:
+            if "/shares/" + encode_sharing_url(LINK) + "/" in str(request.url):
+                return httpx2.Response(403, headers=JSON_TYPE, text=json_error("accessDenied"))
+            return httpx2.Response(200, content=b"file-bytes")
+
+        storage = Storage()
+        storage.handler = respond  # type: ignore[method-assign]
+
+        assert await read_as_agentic_user(storage) is None
+
+        [span] = finished(telemetry, DOWNLOAD_SPAN)
+        assert summary(span) == {
+            "kind": SpanKind.INTERNAL,
+            "status": StatusCode.UNSET,
+            "attributes": {
+                "files.download.route": "fallback",
+                "files.download.link_status": 403,
+                "http.response.status_code": 200,
+            },
+            "events": [],
+        }
+        assert points(telemetry, DOWNLOAD_COUNTER) == [
+            (
+                {
+                    "files.download.route": "link",
+                    "http.response.status_code": 403,
+                    "files.download.error_reason": "refused",
+                },
+                1,
+            ),
+            ({"files.download.route": "fallback", "http.response.status_code": 200}, 1),
+        ]
+
+    async def test_records_the_content_url_reads_outcome_and_both_requests_when_the_fallback_also_fails(
+        self, telemetry
+    ):
+        def respond(request: httpx2.Request) -> httpx2.Response:
+            if "/shares/" + encode_sharing_url(LINK) + "/" in str(request.url):
+                return httpx2.Response(404, headers=JSON_TYPE, text=json_error("itemNotFound"))
+            return httpx2.Response(403, headers=JSON_TYPE, text=json_error("accessDenied"))
+
+        storage = Storage()
+        storage.handler = respond  # type: ignore[method-assign]
+
+        assert isinstance(await read_as_agentic_user(storage), FileAccessError)
+
+        [span] = finished(telemetry, DOWNLOAD_SPAN)
+        assert (dict(span.attributes or {}), span.status.status_code) == (
+            {
+                "files.download.route": "fallback",
+                "files.download.link_status": 404,
+                "http.response.status_code": 403,
+                "files.download.error_reason": "refused",
+                "files.download.error_code": "accessDenied",
+            },
+            StatusCode.ERROR,
+        )
         assert points(telemetry, DOWNLOAD_COUNTER) == [
             (
                 {
@@ -1480,8 +1550,59 @@ class TestAnAgenticUserRead:
                     "files.download.error_reason": "not_found",
                 },
                 1,
+            ),
+            (
+                {
+                    "files.download.route": "fallback",
+                    "http.response.status_code": 403,
+                    "files.download.error_reason": "refused",
+                },
+                1,
+            ),
+        ]
+
+    async def test_surfaces_a_cancel_while_the_fallbacks_token_is_acquired_without_a_fallback_request(
+        self, telemetry, caplog
+    ):
+        waiting = asyncio.Event()
+        tokens = 0
+
+        async def second_token_waits() -> Optional[str]:
+            nonlocal tokens
+            tokens += 1
+            if tokens == 1:
+                return "agent-token"
+            waiting.set()
+            await asyncio.Event().wait()
+            return "agent-token"
+
+        storage = Storage(403, headers=JSON_TYPE, body=json_error("accessDenied"))
+        credential = GraphCredential(actor="agentic_user", token=second_token_waits)
+        task = asyncio.create_task(
+            download(storage, url=LINK, content_url=CONTENT_URL, tenant_id=None, credential=credential)
+        )
+        await asyncio.wait_for(waiting.wait(), 5)
+        task.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert len(storage.requests) == 1
+        assert len(logged_warnings(caplog)) == 1
+        assert points(telemetry, DOWNLOAD_COUNTER) == [
+            (
+                {
+                    "files.download.route": "link",
+                    "http.response.status_code": 403,
+                    "files.download.error_reason": "refused",
+                },
+                1,
             )
         ]
+        [span] = finished(telemetry, DOWNLOAD_SPAN)
+        assert (dict(span.attributes or {}), span.status.status_code) == (
+            {"files.download.route": "fallback", "files.download.link_status": 403},
+            StatusCode.ERROR,
+        )
 
     async def test_records_a_network_failure_with_no_status(self, telemetry):
         error = await read_as_agentic_user(Storage(error=httpx2.ConnectError("unreachable")))
