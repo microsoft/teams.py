@@ -1426,6 +1426,14 @@ def recorded_text(telemetry: Telemetry) -> str:
 
 
 class TestAnAgenticUserRead:
+    async def test_records_the_content_url_route_when_the_download_url_has_a_tempauth_parameter(self, telemetry):
+        assert await read_as_agentic_user(Storage(), link=f"{LINK}&tempauth=v1.abc") is None
+
+        attributes = {"files.download.route": "content_url", "http.response.status_code": 200}
+        [span] = finished(telemetry, DOWNLOAD_SPAN)
+        assert dict(span.attributes or {}) == attributes
+        assert points(telemetry, DOWNLOAD_COUNTER) == [(attributes, 1)]
+
     async def test_records_the_link_route_on_a_link_read(self, telemetry):
         assert await read_as_agentic_user(Storage()) is None
 

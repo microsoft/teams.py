@@ -446,10 +446,13 @@ async def _open_agentic_file_stream(
     if not target.content_url:
         raise RuntimeError("cannot download file: no content URL is available")
 
-    # A card that names a tenant is a bot's file card, whose `downloadUrl` is not a sharing link.
+    # The sharing link an agentic user's file is read by: the card's trimmed `download_url`, when it starts with
+    # `https://` in any letter case.
+    # A bot's file card has none: one that names a tenant, or whose `download_url` has a `tempauth` parameter.
+    # Its file is read by `content_url`.
     tenant_id = (target.tenant_id or "").strip(_ASCII_WHITESPACE)
     link = (target.download_url or "").strip(_ASCII_WHITESPACE)
-    is_link = not tenant_id and link.lower().startswith("https://")
+    is_link = not tenant_id and link.lower().startswith("https://") and not _is_pre_authorized_url(link)
 
     content_url = target.content_url
 
@@ -1326,7 +1329,7 @@ def _origin_of(url: str) -> str:
 
 
 def _is_pre_authorized_url(url: str) -> bool:
-    """Whether a download URL is pre-authorized, read from its query. Only this is recorded, never the URL."""
+    """Whether a download URL has a `tempauth` query parameter, read from its query."""
     try:
         query = urlsplit(url).query
     except ValueError:

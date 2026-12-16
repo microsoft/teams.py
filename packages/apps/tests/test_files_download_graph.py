@@ -1388,6 +1388,65 @@ async def _read_link(client: httpx2.AsyncClient) -> str:
         return opened.source_url
 
 
+class TestReadingABotsFileCardWithATempauthLink:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "download_url",
+        [
+            "https://contoso.sharepoint.com/download.aspx?UniqueId=abc&tempauth=v1.abc",
+            "https://contoso.sharepoint.com/download.aspx?TempAuth=v1.abc",
+            "https://contoso.sharepoint.com/download.aspx?tempauth",
+        ],
+        ids=["tempauth", "TempAuth", "bare tempauth"],
+    )
+    async def test_reads_the_content_url_when_the_download_url_has_a_tempauth_parameter(
+        self, download_url: str, caplog: pytest.LogCaptureFixture
+    ):
+        calls: List[httpx2.Request] = []
+
+        def respond(request: httpx2.Request) -> httpx2.Response:
+            calls.append(request)
+            return httpx2.Response(200, content=b"bytes")
+
+        async with open_file_stream(
+            _target(download_url=download_url, content_url=CONTENT_URL),
+            client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
+            credential=_credential("agentic_user", AGENTIC_JWT),
+        ) as opened:
+            await collect_stream(opened.chunks)
+
+        assert [str(call.url) for call in calls] == [_shares_url(CONTENT_URL)]
+        assert opened.source_url == _shares_url(CONTENT_URL)
+        assert [r for r in caplog.records if r.levelname == "WARNING"] == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "link",
+        [
+            "https://contoso-my.sharepoint.com/:b:/g/personal/a/tempauth/EaBcDeF",
+            "https://contoso-my.sharepoint.com/:b:/g/personal/a/EaBcDeF#tempauth=v1",
+            "https://contoso-my.sharepoint.com/:b:/g/personal/a/EaBcDeF?x=tempauth",
+        ],
+        ids=["in its path", "in its fragment", "as a value"],
+    )
+    async def test_reads_the_link_when_tempauth_is_not_a_query_key(self, link: str, caplog: pytest.LogCaptureFixture):
+        calls: List[httpx2.Request] = []
+
+        def respond(request: httpx2.Request) -> httpx2.Response:
+            calls.append(request)
+            return httpx2.Response(200, content=b"bytes")
+
+        async with open_file_stream(
+            _target(download_url=link, content_url=CONTENT_URL),
+            client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
+            credential=_credential("agentic_user", AGENTIC_JWT),
+        ) as opened:
+            await collect_stream(opened.chunks)
+
+        assert [str(call.url) for call in calls] == [_shares_url(link)]
+        assert [r for r in caplog.records if r.levelname == "WARNING"] == []
+
+
 class TestFallingBackToTheContentUrl:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("status,code", [(400, "invalidRequest"), (403, "accessDenied"), (404, "itemNotFound")])
