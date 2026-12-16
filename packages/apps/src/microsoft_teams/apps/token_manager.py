@@ -251,20 +251,28 @@ class TokenManager:
 
     async def get_bot_token(self) -> Optional[TokenProtocol]:
         """Refresh the bot authentication token."""
-        return await self.get_app_token(self._cloud.bot_scope, default_tenant_id=self._cloud.login_tenant)
+        return await self.get_app_token(self._cloud.bot_scope)
 
     async def get_app_token(
         self,
         scope: str,
         tenant_id: Optional[str] = None,
         *,
-        default_tenant_id: str | None = None,
         caller_name: str | None = None,
     ) -> Optional[TokenProtocol]:
-        """Get an app token for the requested scope."""
-        resolved_tenant_id = self._resolve_tenant_id(tenant_id, default_tenant_id or self._cloud.login_tenant)
-        if resolved_tenant_id is None:
-            raise ValueError("tenant_id is required to get an app token")
+        """
+        Get an app token for the requested scope.
+
+        The tenant resolves as `tenant_id` -> credentials tenant -> a default for the scope: the cloud's login
+        tenant for the Bot Framework scope and "common" for the Graph scope. Any other scope has no default and
+        requires an explicit or configured tenant, except with managed identity credentials, which do not use a
+        tenant. Without credentials this returns None.
+
+        The defaults match the scope string exactly against `cloud.bot_scope` and `cloud.graph_scope`. Another
+        spelling of the same resource, such as `00000003-0000-0000-c000-000000000000/.default` for Graph, has no
+        default tenant.
+        """
+        resolved_tenant_id = self._resolve_tenant_id(tenant_id, self._default_tenant_id_for_scope(scope))
         token = await self._get_token(
             scope,
             tenant_id=resolved_tenant_id,
@@ -284,11 +292,7 @@ class TokenManager:
         Returns:
             The graph token or None if not available
         """
-        return await self.get_app_token(
-            self._cloud.graph_scope,
-            tenant_id=tenant_id,
-            default_tenant_id=DEFAULT_TENANT_FOR_GRAPH_TOKEN,
-        )
+        return await self.get_app_token(self._cloud.graph_scope, tenant_id)
 
     async def get_sharepoint_token(self, scope: str, tenant_id: Optional[str] = None) -> Optional[TokenProtocol]:
         """
@@ -451,23 +455,23 @@ class TokenManager:
         raise ValueError(f"{error_prefix}: {error_description}")
 
     async def _get_token(
-        self, scope: str, tenant_id: str, *, caller_name: str | None = None
+        self, scope: str, tenant_id: str | None, *, caller_name: str | None = None
     ) -> Optional[TokenProtocol]:
         credentials = self._credentials
-        if self._credentials is None:
+        if credentials is None:
             if caller_name:
                 logger.debug(f"No credentials provided for {caller_name}")
             return None
+        if isinstance(credentials, ManagedIdentityCredentials):
+            # Managed identity tokens are tenant-agnostic, so no tenant is needed.
+            return await self._get_token_with_managed_identity(credentials, scope)
+        if tenant_id is None:
+            raise ValueError(f"tenant_id is required to get an app token for scope {scope}")
         if isinstance(credentials, ClientCredentials):
             return await self._get_token_with_client_credentials(credentials, scope, tenant_id)
-        elif isinstance(credentials, ManagedIdentityCredentials):
-            return await self._get_token_with_managed_identity(credentials, scope)
         elif isinstance(credentials, FederatedIdentityCredentials):
             return await self._get_token_with_federated_identity(credentials, scope, tenant_id)
-        elif isinstance(credentials, TokenCredentials):
-            return await self._get_token_with_token_provider(credentials, scope, tenant_id)
-
-        return None
+        return await self._get_token_with_token_provider(credentials, scope, tenant_id)
 
     async def _get_token_with_client_credentials(
         self,
@@ -689,6 +693,13 @@ class TokenManager:
         )
         self._managed_identity_clients[mi_client_id] = client
         return client
+
+    def _default_tenant_id_for_scope(self, scope: str) -> str | None:
+        if scope == self._cloud.bot_scope:
+            return self._cloud.login_tenant
+        if scope == self._cloud.graph_scope:
+            return DEFAULT_TENANT_FOR_GRAPH_TOKEN
+        return None
 
     def _resolve_tenant_id(self, tenant_id: str | None, default_tenant_id: str | None) -> str | None:
         return tenant_id or (self._credentials.tenant_id if self._credentials else None) or default_tenant_id
