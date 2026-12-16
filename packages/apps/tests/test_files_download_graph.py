@@ -7,7 +7,6 @@ Licensed under the MIT License.
 
 import base64
 import json
-import logging
 from typing import List, Optional
 
 import httpx2
@@ -380,7 +379,7 @@ class TestGraphRouteOutsidePersonalScope:
         assert len(rec.calls) == 0
 
     @pytest.mark.asyncio
-    async def test_keeps_the_scope_error_for_a_file_carrying_a_download_url_even_for_an_agentic_user(self):
+    async def test_keeps_the_scope_error_for_a_file_carrying_a_download_url_on_an_app_turn(self):
         # Graph is never substituted for a URL the platform supplied, and the pre-authorized route is unvalidated
         # outside `personal`.
         rec = _Recorder([200])
@@ -389,7 +388,7 @@ class TestGraphRouteOutsidePersonalScope:
             async with open_file_stream(
                 _target(scope="groupChat", download_url=DOWNLOAD_URL, content_url=CONTENT_URL),
                 client=rec.client,
-                credential=_credential("agentic_user", AGENTIC_JWT),
+                credential=_credential("app", APP_JWT),
             ):
                 pass
 
@@ -585,6 +584,37 @@ class TestRedirects:
         assert len(rec.calls) == 2
         assert rec.auth_of(1) == f"Bearer {AGENTIC_JWT}"
 
+    @pytest.mark.asyncio
+    async def test_keeps_the_token_and_prefer_on_a_redirect_to_another_graph_url(self):
+        rec = _RedirectRecorder("https://graph.microsoft.com/v1.0/drives/d/items/i/content")
+
+        async with open_file_stream(
+            _target(content_url=CONTENT_URL), client=rec.client(), credential=_credential("agentic_user", AGENTIC_JWT)
+        ) as opened:
+            body = b"".join([chunk async for chunk in opened.chunks])
+
+        assert len(rec.calls) == 2
+        assert str(rec.calls[0].url).startswith("https://graph.microsoft.com/v1.0/shares/")
+        assert str(rec.calls[1].url) == "https://graph.microsoft.com/v1.0/drives/d/items/i/content"
+        assert rec.auth_of(1) == f"Bearer {AGENTIC_JWT}"
+        assert rec.calls[1].headers.get_list("prefer") == ["useGraphUrl"]
+        assert body == b"bytes"
+
+
+class TestRedirectHeaders:
+    @pytest.mark.asyncio
+    async def test_keeps_other_headers_such_as_prefer_on_a_redirect_to_another_host(self):
+        rec = _RedirectRecorder("https://contoso-my.sharepoint.com/blob/1")
+
+        async with open_file_stream(
+            _target(content_url=CONTENT_URL), client=rec.client(), credential=_credential("agentic_user", AGENTIC_JWT)
+        ):
+            pass
+
+        assert len(rec.calls) == 2
+        assert rec.auth_of(1) is None
+        assert rec.calls[1].headers.get_list("prefer") == ["useGraphUrl"]
+
 
 class TestSharedClientCredentials:
     @pytest.mark.asyncio
@@ -619,45 +649,116 @@ class TestSovereignHost:
         assert "graph.microsoft.com" not in str(rec.calls[0].url)
 
 
-class TestAgenticTurnCarryingAPreauthUrl:
-    """
-    Guards an identity switch that cannot happen yet.
-
-    The agentic credential is reached only through the "no download_url" arm, and that arm fires for every agent solely
-    because the platform does not send agents a download_url. If that changes, the bytes still arrive and nothing
-    raises, but they are fetched unauthenticated, so the only trace of the identity switch is in someone's audit log.
-    These tests are the only thing keeping the warning alive, since no real activity can reach the branch.
-    """
-
+class TestAgenticUsersTurn:
     @pytest.mark.asyncio
-    async def test_warns_that_the_bytes_are_not_attributed_to_the_agentic_user(self, caplog):
+    @pytest.mark.parametrize("scope", ["personal", "groupChat", "channel"])
+    async def test_reads_it_through_graph_on_an_agentic_user_turn_in_every_scope_and_never_requests_the_download_url(
+        self, scope: str
+    ):
         rec = _Recorder([200])
 
-        with caplog.at_level(logging.WARNING, logger="microsoft_teams.apps.files.download"):
+        async with open_file_stream(
+            _target(scope=scope, download_url=DOWNLOAD_URL, content_url=CONTENT_URL),
+            client=rec.client,
+            credential=_credential("agentic_user", AGENTIC_JWT),
+        ) as opened:
+            assert opened.source_url != DOWNLOAD_URL
+
+        assert len(rec.calls) == 1
+        assert f"/shares/{encode_sharing_url(CONTENT_URL)}/driveItem/content" in str(rec.calls[0].url)
+        assert rec.auth_of(0) == f"Bearer {AGENTIC_JWT}"
+
+    @pytest.mark.asyncio
+    async def test_sends_a_prefer_header_on_an_agentic_users_graph_read(self):
+        rec = _Recorder([200])
+
+        async with open_file_stream(
+            _target(content_url=CONTENT_URL), client=rec.client, credential=_credential("agentic_user", AGENTIC_JWT)
+        ):
+            pass
+
+        assert len(rec.calls) == 1
+        assert rec.auth_of(0) == f"Bearer {AGENTIC_JWT}"
+        assert rec.calls[0].headers.get_list("prefer") == ["useGraphUrl"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("scope", ["personal", "groupChat", "channel"])
+    @pytest.mark.parametrize("download_url", [DOWNLOAD_URL, None])
+    async def test_fails_on_an_agentic_user_turn_when_the_file_has_no_content_url_before_any_request(
+        self, scope: str, download_url: Optional[str]
+    ):
+        rec = _Recorder([200])
+
+        with pytest.raises(RuntimeError) as err:
             async with open_file_stream(
-                _target(download_url=DOWNLOAD_URL, content_url=CONTENT_URL),
+                _target(scope=scope, download_url=download_url),
                 client=rec.client,
                 credential=_credential("agentic_user", AGENTIC_JWT),
             ):
                 pass
 
-        warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
-        assert len(warnings) == 1
-        assert "not attributed to the agentic user" in warnings[0]
+        assert type(err.value) is RuntimeError
+        assert str(err.value) == "cannot download file: no content URL is available"
+        assert len(rec.calls) == 0
+
+
+class TestAgenticAppInstanceTurn:
+    @pytest.mark.asyncio
+    async def test_reads_a_personal_file_from_its_download_url_and_never_through_graph_with_no_prefer_header(self):
+        rec = _Recorder([200])
+        credential = GraphCredential(actor="agentic_user", token=_resolve_to(AGENTIC_JWT), agentic_app_instance=True)
+
+        async with open_file_stream(
+            _target(download_url=DOWNLOAD_URL, content_url=CONTENT_URL), client=rec.client, credential=credential
+        ):
+            pass
+
+        assert [str(call.url) for call in rec.calls] == [DOWNLOAD_URL]
+        assert rec.auth_of(0) is None
+        assert rec.calls[0].headers.get_list("prefer") == []
 
     @pytest.mark.asyncio
-    async def test_stays_silent_for_the_app_credential(self, caplog):
+    @pytest.mark.parametrize("scope", ["groupChat", "channel"])
+    async def test_reads_a_content_url_only_file_through_graph_with_no_prefer_header(self, scope: str):
+        rec = _Recorder([200])
+        credential = GraphCredential(actor="agentic_user", token=_resolve_to(AGENTIC_JWT), agentic_app_instance=True)
+
+        async with open_file_stream(
+            _target(scope=scope, content_url=CONTENT_URL), client=rec.client, credential=credential
+        ):
+            pass
+
+        assert len(rec.calls) == 1
+        assert f"/shares/{encode_sharing_url(CONTENT_URL)}/driveItem/content" in str(rec.calls[0].url)
+        assert rec.auth_of(0) == f"Bearer {AGENTIC_JWT}"
+        assert rec.calls[0].headers.get_list("prefer") == []
+
+
+class TestBotTurn:
+    @pytest.mark.asyncio
+    async def test_reads_the_download_url_directly_on_an_app_turn_with_no_prefer_header(self):
         rec = _Recorder([200])
 
-        with caplog.at_level(logging.WARNING, logger="microsoft_teams.apps.files.download"):
-            async with open_file_stream(
-                _target(download_url=DOWNLOAD_URL, content_url=CONTENT_URL),
-                client=rec.client,
-                credential=_credential(),
-            ):
-                pass
+        async with open_file_stream(
+            _target(download_url=DOWNLOAD_URL, content_url=CONTENT_URL), client=rec.client, credential=_credential()
+        ):
+            pass
 
-        assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == []
+        assert [str(call.url) for call in rec.calls] == [DOWNLOAD_URL]
+        assert rec.auth_of(0) is None
+        assert rec.calls[0].headers.get_list("prefer") == []
+
+    @pytest.mark.asyncio
+    async def test_sends_no_prefer_header_on_an_app_turns_graph_read(self):
+        rec = _Recorder([200])
+
+        async with open_file_stream(_target(content_url=CONTENT_URL), client=rec.client, credential=_credential()):
+            pass
+
+        assert len(rec.calls) == 1
+        assert f"/shares/{encode_sharing_url(CONTENT_URL)}/driveItem/content" in str(rec.calls[0].url)
+        assert rec.auth_of(0) == f"Bearer {APP_JWT}"
+        assert rec.calls[0].headers.get_list("prefer") == []
 
 
 class TestErrorBodyBounding:

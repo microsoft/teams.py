@@ -35,6 +35,9 @@ logger = logging.getLogger(__name__)
 # How much of an error body to keep. Enough for a Graph error envelope, small enough to never matter.
 _ERROR_BODY_LIMIT = 2048
 
+# The `Prefer` value sent on Graph reads on an agentic user's turn.
+_AGENTIC_USER_GRAPH_PREFER = "useGraphUrl"
+
 
 @dataclass
 class FileFetchTarget:
@@ -49,7 +52,7 @@ class FileFetchTarget:
     content_url: Optional[str] = None
     """
     Browsable URL to the item in OneDrive/SharePoint. Used as the Graph sharing locator when no `download_url` is
-    present.
+    present, or on an agentic user's turn.
     """
 
     content_type: Optional[str] = None
@@ -83,6 +86,14 @@ class GraphCredential:
 
     base_url_root: Optional[str] = None
     """Graph host root, e.g. `https://graph.microsoft.com`. The API version is appended at the point of use."""
+
+    agentic_app_instance: bool = False
+    """Whether the turn is an agentic app instance's: an agentic recipient with no agentic user ID."""
+
+
+def _is_agentic_user_turn(credential: GraphCredential) -> bool:
+    """Whether the credential is an agentic user's, not an agentic app instance's."""
+    return credential.actor == "agentic_user" and not credential.agentic_app_instance
 
 
 @dataclass
@@ -192,7 +203,7 @@ class OpenedFileStream:
 
 def is_graph_route_open(scope: ConversationType, actor: Optional[FileActor]) -> bool:
     """
-    Whether a file that arrived with only a `content_url` may be read through Graph in this scope, as this actor.
+    Whether a file may be read through Graph via its `content_url` in this scope, as this actor.
 
     Shared by the attachment mapper and the download dispatcher so the two cannot drift: a file `list()` surfaces on its
     `content_url` is always one `download()` will open. `personal` is open to every actor. `groupChat` and `channel` are
@@ -218,13 +229,19 @@ async def open_file_stream(
     Open a byte stream for an inbound file, keyed on its conversation scope so every scope's receive path extends this
     one place rather than branching in callers.
 
-    `personal` takes either route. In `groupChat` and `channel` the platform delivers file attachments only to an
-    agentic user, each carrying just a `content_url`, so they open only through Graph, as `is_graph_route_open` decides.
-    Everything else raises `FileScopeNotSupportedError`.
+    On an agentic user's turn, a file opens through Graph via its `content_url`, in the scopes `is_graph_route_open`
+    allows. Otherwise `personal` takes either route. In `groupChat` and `channel` the platform delivers file attachments
+    only to an agentic user, each carrying just a `content_url`, so they open only through Graph, as
+    `is_graph_route_open` decides. Everything else raises `FileScopeNotSupportedError`.
     """
     # Inline images live on the Bot API, so neither file route nor its scope restriction applies.
     if target.attachment_style == "inlineImage":
         async with _open_inline_image_stream(target, client=client, credential=bot_api_credential) as opened:
+            yield opened
+        return
+
+    if credential is not None and _is_agentic_user_turn(credential):
+        async with _open_agentic_file_stream(target, client=client, credential=credential) as opened:
             yield opened
         return
 
@@ -244,6 +261,24 @@ async def open_file_stream(
         return
 
     raise FileScopeNotSupportedError(target.scope)
+
+
+@asynccontextmanager
+async def _open_agentic_file_stream(
+    target: FileFetchTarget,
+    *,
+    client: Optional[httpx2.AsyncClient],
+    credential: GraphCredential,
+) -> AsyncGenerator[OpenedFileStream]:
+    """Read a file on an agentic user's turn, through Graph via its `content_url`, as the agentic user."""
+    if not is_graph_route_open(target.scope, credential.actor):
+        raise FileScopeNotSupportedError(target.scope)
+
+    if not target.content_url:
+        raise RuntimeError("cannot download file: no content URL is available")
+
+    async with _open_graph_file_stream(target, target.content_url, client=client, credential=credential) as opened:
+        yield opened
 
 
 async def _send_following_https_redirects(http: httpx2.AsyncClient, request: httpx2.Request) -> httpx2.Response:
@@ -292,8 +327,7 @@ async def _open_personal_file_stream(
 ) -> AsyncGenerator[OpenedFileStream]:
     url = target.download_url
 
-    # The Agentic User case: a browsable `content_url` arrives in place of a `download_url`, so Graph is the only
-    # route to the bytes.
+    # A browsable `content_url` arrives in place of a `download_url`, so Graph is the only route to the bytes.
     if not url:
         if not target.content_url:
             raise RuntimeError("cannot download file: no download URL is available")
@@ -301,18 +335,6 @@ async def _open_personal_file_stream(
         async with _open_graph_file_stream(target, target.content_url, client=client, credential=credential) as opened:
             yield opened
         return
-
-    # Unreachable today: the platform's agentic path never sets a download URL, which is the only reason the arm above
-    # always fires for an agent. If that ever changes, the bytes still arrive and nothing fails, but they are fetched
-    # unauthenticated and attributed to nobody, so the switch away from the agent's own identity would be invisible
-    # except in an audit log. Warn rather than reroute: rerouting would ignore a working URL, which is the escalation
-    # the automatic-credential rule exists to prevent.
-    if credential is not None and credential.actor == "agentic_user":
-        logger.warning(
-            "an agentic turn received a file carrying a pre-authorized download URL, which the platform did not "
-            "previously send to agents. The SDK is using that URL, so these bytes are not attributed to the agentic "
-            "user."
-        )
 
     if not url.lower().startswith("https://"):
         raise RuntimeError("cannot download file: download URL must use https")
@@ -383,7 +405,10 @@ async def _open_graph_file_stream(
     try:
         # Authentication belongs to the branch, never the downloader: the pre-authorized path strips `Authorization`
         # because that URL carries its own credential, this one requires it.
-        request = http.build_request("GET", url, headers={"Authorization": f"Bearer {token}"})
+        headers = {"Authorization": f"Bearer {token}"}
+        if credential is not None and _is_agentic_user_turn(credential):
+            headers["Prefer"] = _AGENTIC_USER_GRAPH_PREFER
+        request = http.build_request("GET", url, headers=headers)
         response = await _send_following_https_redirects(http, request)
 
         try:

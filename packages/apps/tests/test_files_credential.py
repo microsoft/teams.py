@@ -9,7 +9,7 @@ from typing import Optional
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from microsoft_teams.api import AgenticIdentity
+from microsoft_teams.api import Account, AgenticIdentity
 from microsoft_teams.apps.files_credential import select_files_credential, select_inline_image_credential
 
 
@@ -31,9 +31,23 @@ AGENTIC = AgenticIdentity(
 )
 
 
+def _recipient(identity: Optional[AgenticIdentity]) -> Optional[Account]:
+    if identity is None:
+        return None
+
+    return Account(
+        id="agent-id",
+        agentic_app_blueprint_id=identity.agentic_app_blueprint_id,
+        agentic_app_id=identity.agentic_app_id,
+        agentic_user_id=identity.agentic_user_id,
+        tenant_id=identity.tenant_id,
+    )
+
+
 def _selector(
     *,
     agentic_identity: Optional[AgenticIdentity] = None,
+    recipient: Optional[Account] = None,
     app_token: Optional[FakeToken] = None,
     agentic_token: Optional[FakeToken] = None,
     base_url_root: Optional[str] = None,
@@ -41,7 +55,7 @@ def _selector(
     get_app = AsyncMock(return_value=app_token)
     get_agentic = AsyncMock(return_value=agentic_token)
     credential = select_files_credential(
-        agentic_identity=agentic_identity,
+        recipient=recipient or _recipient(agentic_identity),
         graph_base_url_root=base_url_root,
         get_app_graph_token=get_app,
         get_agentic_graph_token=get_agentic,
@@ -86,6 +100,96 @@ class TestSelectFilesCredential:
         await credential.token()
 
         get_agentic.assert_awaited_once_with(AGENTIC)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("agentic_user_id", [None, ""])
+    async def test_marks_an_agentic_identity_with_no_agentic_user_id_as_an_agentic_app_instance(
+        self, agentic_user_id: Optional[str]
+    ):
+        instance = AgenticIdentity(
+            agentic_app_blueprint_id="blueprint-1", agentic_app_id="agentic-app-1", agentic_user_id=agentic_user_id
+        )
+
+        credential, _, _ = _selector(agentic_identity=instance)
+
+        assert credential.actor == "agentic_user"
+        assert credential.agentic_app_instance is True
+
+    @pytest.mark.asyncio
+    async def test_marks_an_agentic_recipient_whose_role_is_not_agentic_user_as_an_agentic_app_instance(self):
+        recipient = Account(
+            id="agent-id",
+            role="agenticAppInstance",
+            agentic_app_blueprint_id="blueprint-1",
+            agentic_app_id="agentic-app-1",
+        )
+
+        credential, _, _ = _selector(recipient=recipient)
+
+        assert credential.actor == "agentic_user"
+        assert credential.agentic_app_instance is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("role", ["agenticUser", "AGENTICUSER", "agenticuser"])
+    async def test_reads_as_the_agentic_user_for_a_recipient_whose_role_is_agentic_user_in_any_letter_case(
+        self, role: str
+    ):
+        recipient = Account(id="agent-id", role=role, agentic_app_id="agentic-app-1")
+
+        credential, get_app, _ = _selector(recipient=recipient, app_token=FakeToken("app-token"))
+
+        assert credential.actor == "agentic_user"
+        assert credential.agentic_app_instance is False
+        with pytest.raises(RuntimeError, match="agentic user recipient has no agentic user ID"):
+            await credential.token()
+        get_app.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_reads_as_the_agentic_user_for_a_recipient_with_an_agentic_user_id_and_no_blueprint_id(self):
+        recipient = Account(id="agent-id", agentic_app_id="agentic-app-1", agentic_user_id="agentic-user-1")
+
+        credential, _, get_agentic = _selector(recipient=recipient, agentic_token=FakeToken("agentic-token"))
+
+        assert credential.actor == "agentic_user"
+        assert credential.agentic_app_instance is False
+        assert await credential.token() == "agentic-token"
+        get_agentic.assert_awaited_once_with(
+            AgenticIdentity(
+                agentic_app_blueprint_id="", agentic_app_id="agentic-app-1", agentic_user_id="agentic-user-1"
+            )
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "agentic_app_id,agentic_user_id,missing",
+        [
+            (None, None, "agentic app ID or agentic user ID"),
+            ("agentic-app-1", None, "agentic user ID"),
+            (None, "agentic-user-1", "agentic app ID"),
+        ],
+    )
+    async def test_raises_naming_the_missing_ids_for_an_agentic_user_recipient_without_them(
+        self, agentic_app_id: Optional[str], agentic_user_id: Optional[str], missing: str
+    ):
+        recipient = Account(
+            id="agent-id", role="agenticUser", agentic_app_id=agentic_app_id, agentic_user_id=agentic_user_id
+        )
+
+        credential, get_app, get_agentic = _selector(recipient=recipient, app_token=FakeToken("app-token"))
+
+        assert credential.actor == "agentic_user"
+        assert credential.agentic_app_instance is False
+        with pytest.raises(RuntimeError) as err:
+            await credential.token()
+        assert str(err.value) == f"agentic user recipient has no {missing}"
+        get_app.assert_not_awaited()
+        get_agentic.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_does_not_mark_an_agentic_identity_with_an_agentic_user_id_as_an_agentic_app_instance(self):
+        credential, _, _ = _selector(agentic_identity=AGENTIC)
+
+        assert credential.agentic_app_instance is False
 
     @pytest.mark.asyncio
     async def test_carries_the_graph_host_root_for_both_actors(self):
