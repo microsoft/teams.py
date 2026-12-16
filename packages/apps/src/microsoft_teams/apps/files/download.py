@@ -90,6 +90,9 @@ _ERROR_BODY_TIMEOUT_SECONDS = 5.0
 # A JSON content type, including `+json` types and SharePoint's `application/json;odata=…`.
 _JSON_CONTENT_TYPE = re.compile(r"[/+]json\b", re.IGNORECASE)
 
+# The `Prefer` value sent on Graph reads on an agentic user's turn.
+_AGENTIC_USER_GRAPH_PREFER = "useGraphUrl"
+
 
 @dataclass
 class FileFetchTarget:
@@ -749,7 +752,9 @@ async def _open_graph_file_stream(
     try:
         # Authentication belongs to the branch, never the downloader: each path sends its own token, or none, and
         # this one requires the Graph token.
-        request = http.build_request("GET", url, headers={"Authorization": f"Bearer {token}"})
+        request = http.build_request(
+            "GET", url, headers={"Authorization": f"Bearer {token}", "Prefer": _AGENTIC_USER_GRAPH_PREFER}
+        )
         response = await _send_following_https_redirects(http, request)
 
         try:

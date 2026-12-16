@@ -111,6 +111,16 @@ async def test_reads_the_content_url_with_the_bot_api_token_in_a_scope_the_file_
 
 
 @pytest.mark.asyncio
+async def test_sends_no_prefer_header_on_an_inline_image_read():
+    recorder = _Recorder(body=PNG)
+
+    await _inline_file(recorder, scope="personal").download()
+
+    assert [str(call.url) for call in recorder.calls] == [CONTENT_URL]
+    assert recorder.calls[0].headers.get_list("prefer") == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "data, filename, content_type",
     [

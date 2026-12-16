@@ -562,6 +562,21 @@ class TestRedirects:
         assert rec.auth_of(1) == f"Bearer {AGENTIC_JWT}"
 
 
+class TestRedirectHeaders:
+    @pytest.mark.asyncio
+    async def test_keeps_other_headers_such_as_prefer_on_a_redirect_to_another_host(self):
+        rec = _RedirectRecorder("https://contoso-my.sharepoint.com/blob/1")
+
+        async with open_file_stream(
+            _target(content_url=CONTENT_URL), client=rec.client(), credential=_credential("agentic_user", AGENTIC_JWT)
+        ):
+            pass
+
+        assert len(rec.calls) == 2
+        assert rec.auth_of(1) is None
+        assert rec.calls[1].headers.get_list("prefer") == ["useGraphUrl"]
+
+
 class TestSharedClientCredentials:
     @pytest.mark.asyncio
     async def test_strips_a_client_default_authorization_on_the_preauth_path(self):
@@ -621,6 +636,19 @@ class TestAgenticUsersTurn:
         sharepoint_token.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_asks_graph_to_return_the_bytes_directly_in_a_prefer_header(self):
+        rec = _Recorder([200])
+
+        async with open_file_stream(
+            _target(content_url=CONTENT_URL), client=rec.client, credential=_credential("agentic_user", AGENTIC_JWT)
+        ):
+            pass
+
+        assert len(rec.calls) == 1
+        assert rec.auth_of(0) == f"Bearer {AGENTIC_JWT}"
+        assert rec.calls[0].headers.get_list("prefer") == ["useGraphUrl"]
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("scope", ["personal", "groupChat", "channel"])
     @pytest.mark.parametrize("download_url", [DOWNLOAD_URL, None])
     async def test_refuses_a_file_with_no_content_url_before_any_request(self, scope: str, download_url: Optional[str]):
@@ -661,6 +689,21 @@ class TestBotTurnWithADownloadUrl:
         assert str(rec.calls[0].url) == DOWNLOAD_URL
         assert rec.auth_of(0) == f"Bearer {SHAREPOINT_TOKEN}"
         sharepoint_token.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_sends_no_prefer_header_on_a_bots_download_url_read(self):
+        rec = _Recorder([200])
+
+        async with open_file_stream(
+            _target(download_url=DOWNLOAD_URL, content_url=CONTENT_URL),
+            client=rec.client,
+            credential=_credential(),
+            sharepoint_credential=SharePointCredential(token=AsyncMock(return_value=SHAREPOINT_TOKEN)),
+        ):
+            pass
+
+        assert [str(call.url) for call in rec.calls] == [DOWNLOAD_URL]
+        assert rec.calls[0].headers.get_list("prefer") == []
 
 
 class TestBotTurnWithOnlyAContentUrl:
