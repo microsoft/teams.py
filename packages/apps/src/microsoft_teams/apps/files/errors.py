@@ -151,7 +151,7 @@ class FileDownloadError(RuntimeError):
     details: Optional[str] = None
     """
     What the service said, truncated, on an agentic user's Graph read.
-    On a sharing link read, any address on the link's host and any `u!` encoded link in it are replaced by `redacted`.
+    Any address on the read URL's host and any `u!` encoded link in it are replaced by `redacted`.
     Also appended to the message.
     `None` on a download URL read.
     """
@@ -249,7 +249,8 @@ class FileAccessError(FileError):
     details: Optional[str]
     """
     What the storage service itself said, truncated, when it said anything.
-    On a sharing link read, any address on the link's host and any `u!` encoded link in it are replaced by `redacted`.
+    On an agentic user's Graph read, any address on the read URL's host and any `u!` encoded link in it are replaced by
+    `redacted`.
 
     A `403` covers an unconsented scope, a file the identity was never granted, and a drive item that does not exist,
     which are indistinguishable on the wire: Graph answers all three with `403`, because telling an unauthorized

@@ -8,9 +8,11 @@ Licensed under the MIT License.
 import asyncio
 import base64
 import gc
+import ipaddress
 import json
 import logging
 import re
+import ssl
 import time
 import weakref
 from typing import AsyncIterator, List, Optional
@@ -695,6 +697,50 @@ class TestRedirects:
         assert len(rec.calls) == 2
         assert rec.auth_of(1) == f"Bearer {AGENTIC_JWT}"
 
+    @pytest.mark.asyncio
+    async def test_keeps_the_bearer_and_prefer_on_a_real_same_host_hop(self, tmp_path):
+        # MockTransport bypasses httpx2's own redirect request building, so this one sends real HTTPS requests.
+        cert, key = _self_signed_localhost(tmp_path)
+        heads: List[bytes] = []
+
+        async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            head = await reader.readuntil(b"\r\n\r\n")
+            heads.append(head)
+            if b"/v1.0/shares/" in head:
+                writer.write(
+                    b"HTTP/1.1 302 Found\r\nLocation: /v1.0/drives/b!1/items/01/content\r\n"
+                    b"Content-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+            else:
+                writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nbytes")
+            await writer.drain()
+            writer.close()
+
+        server_tls = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+        server_tls.load_cert_chain(cert, key)
+        server = await asyncio.start_server(serve, "127.0.0.1", 0, ssl=server_tls)
+        port = server.sockets[0].getsockname()[1]
+        credential = GraphCredential(
+            actor="agentic_user", token=_resolve_to(AGENTIC_JWT), base_url_root=f"https://127.0.0.1:{port}"
+        )
+
+        try:
+            async with httpx2.AsyncClient(verify=ssl.create_default_context(cafile=cert)) as client:
+                async with open_file_stream(
+                    _target(content_url=CONTENT_URL), client=client, credential=credential
+                ) as opened:
+                    body = await collect_stream(opened.chunks)
+        finally:
+            server.close()
+            await server.wait_closed()
+
+        assert body == b"bytes"
+        assert [head.split(b" ")[1].split(b"/")[2] for head in heads] == [b"shares", b"drives"]
+        for head in heads:
+            lines = [line.lower() for line in head.split(b"\r\n")]
+            assert f"authorization: bearer {AGENTIC_JWT}".lower().encode() in lines
+            assert b"prefer: redeemsharinglink, usegraphurl" in lines
+
 
 class TestSharedClientCredentials:
     @pytest.mark.asyncio
@@ -1374,6 +1420,38 @@ def _link_then_content_url(link: httpx2.Response, content_url: "httpx2.Response 
     return httpx2.AsyncClient(transport=httpx2.MockTransport(respond)), calls
 
 
+def _self_signed_localhost(directory) -> tuple[str, str]:
+    """A self-signed certificate for 127.0.0.1, written to `directory`, and its key."""
+    import datetime
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "127.0.0.1")])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    certificate = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(minutes=1))
+        .not_valid_after(now + datetime.timedelta(hours=1))
+        .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]), critical=False)
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .sign(key, hashes.SHA256())
+    )
+    cert_path, key_path = directory / "cert.pem", directory / "key.pem"
+    cert_path.write_bytes(certificate.public_bytes(serialization.Encoding.PEM))
+    key_path.write_bytes(
+        key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+    )
+    return str(cert_path), str(key_path)
+
+
 def _graph_error(status: int, code: str, message: str = "Graph said no.") -> httpx2.Response:
     return httpx2.Response(status, json={"error": {"code": code, "message": message}})
 
@@ -1677,7 +1755,7 @@ class TestFallingBackToTheContentUrl:
         assert closed == [True]
 
 
-class TestGraphsTextOnALinkRead:
+class TestGraphsTextOnAnAgenticUserRead:
     LINK_PATH = "https://contoso-my.sharepoint.com/:b:/g/personal/a/EaBcDeF"
 
     @pytest.mark.asyncio
@@ -1733,7 +1811,7 @@ class TestGraphsTextOnALinkRead:
         assert cause.details == "itemNotFound: The Web application at redacted could not be found."
 
     @pytest.mark.asyncio
-    async def test_keeps_a_content_url_reads_text_as_graph_sent_it(self):
+    async def test_replaces_the_content_url_in_a_content_url_reads_text(self):
         message = f"The Web application at {CONTENT_URL} could not be found."
         client = httpx2.AsyncClient(
             transport=httpx2.MockTransport(lambda _: _graph_error(404, "itemNotFound", message))
@@ -1747,7 +1825,59 @@ class TestGraphsTextOnALinkRead:
             ):
                 pass
 
-        assert err.value.details == f"itemNotFound: {message}"
+        assert err.value.details == "itemNotFound: The Web application at redacted could not be found."
+        assert "report.pdf" not in str(err.value)
+
+    @pytest.mark.asyncio
+    async def test_replaces_the_content_url_in_a_refused_content_url_reads_text(self):
+        message = f"The Web application at {CONTENT_URL} could not be found."
+        client = httpx2.AsyncClient(
+            transport=httpx2.MockTransport(lambda _: _graph_error(403, "accessDenied", message))
+        )
+
+        with pytest.raises(FileAccessError) as err:
+            async with open_file_stream(
+                _target(content_url=CONTENT_URL),
+                client=client,
+                credential=_credential("agentic_user", AGENTIC_JWT),
+            ):
+                pass
+
+        assert err.value.details == "accessDenied: The Web application at redacted could not be found."
+
+    @pytest.mark.asyncio
+    async def test_replaces_a_content_url_with_an_apostrophe_as_graph_echoes_it(self):
+        content_url = "https://contoso.sharepoint.com/personal/a/Documents/Bob's Q4 plan.docx"
+        message = (
+            "The Web application at https://contoso.sharepoint.com/personal/a/Documents/Bob's%20Q4%20plan.docx could "
+            "not be found."
+        )
+        client = httpx2.AsyncClient(
+            transport=httpx2.MockTransport(lambda _: _graph_error(403, "accessDenied", message))
+        )
+
+        with pytest.raises(FileAccessError) as err:
+            async with open_file_stream(
+                _target(content_url=content_url),
+                client=client,
+                credential=_credential("agentic_user", AGENTIC_JWT),
+            ):
+                pass
+
+        assert err.value.details == "accessDenied: The Web application at redacted could not be found."
+
+    @pytest.mark.asyncio
+    async def test_replaces_the_content_url_in_the_fallbacks_text(self):
+        client, _ = _link_then_content_url(
+            _graph_error(404, "itemNotFound"),
+            _graph_error(404, "itemNotFound", f"The Web application at {CONTENT_URL} could not be found."),
+        )
+
+        with pytest.raises(FileDownloadError) as err:
+            await _read_link(client)
+
+        assert err.value.details == "itemNotFound: The Web application at redacted could not be found."
+        assert "report.pdf" not in str(err.value)
 
     @pytest.mark.asyncio
     async def test_falls_back_when_the_link_has_no_host_it_can_read(self, caplog: pytest.LogCaptureFixture):
