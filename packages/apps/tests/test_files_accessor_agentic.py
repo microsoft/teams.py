@@ -18,6 +18,7 @@ from microsoft_teams.api import (
 )
 from microsoft_teams.apps.files import FileActor, FilesAccessor
 from microsoft_teams.apps.files.download import GraphCredential
+from microsoft_teams.apps.files.graph_share import encode_sharing_url
 
 CONTENT_URL = "https://contoso.sharepoint.com/personal/a/Documents/report.pdf"
 
@@ -173,24 +174,68 @@ def _attachment_with_download_url(*, content_url: Optional[str] = CONTENT_URL) -
     )
 
 
+LINK = "https://contoso-my.sharepoint.com/:b:/g/personal/a/EaBcDeF?e=xYz12"
+
+
+def _shares_url(sharing_url: str) -> str:
+    return f"https://graph.microsoft.com/v1.0/shares/{encode_sharing_url(sharing_url)}/driveItem/content"
+
+
+async def _urls_read_for(content: dict, scope: str = "personal") -> list[str]:
+    """Download the one listed file on an agentic user's turn and return the URLs requested."""
+    client, urls = _recording_client()
+    attachment = _content_url_attachment(content={"uniqueId": "odsp-unique-id", "fileType": "pdf", **content})
+    accessor = FilesAccessor(_activity([attachment], scope), client=client, credential=_credential("agentic_user"))
+    files = await accessor.list()
+    assert len(files) == 1
+    await files[0].download()
+    return urls
+
+
 class TestFilesAccessorOnAnAgenticUserTurn:
-    # An agentic user's turn reads files through Graph via their `content_url`.
+    # An agentic user's turn reads files through Graph, via the sharing link in `downloadUrl` when there is one,
+    # otherwise via `content_url`.
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("scope", ["personal", "groupChat", "channel"])
-    async def test_lists_it_and_download_reads_it_through_graph(self, scope: str):
-        client, urls = _recording_client()
-        accessor = FilesAccessor(
-            _activity([_attachment_with_download_url()], scope), client=client, credential=_credential("agentic_user")
-        )
+    async def test_lists_it_and_download_reads_it_through_its_sharing_link(self, scope: str):
+        assert await _urls_read_for({"downloadUrl": LINK}, scope) == [_shares_url(LINK)]
 
-        files = await accessor.list()
-        assert len(files) == 1
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "download_url",
+        ["", "   ", "\t\n", "http://contoso-my.sharepoint.com/x", "/relative/link", f"\u00a0{LINK}", "https:/x"],
+        ids=["empty", "spaces", "tab-newline", "http", "relative", "non-breaking-space", "one-slash"],
+    )
+    async def test_reads_the_content_url_when_the_download_url_is_not_an_https_link(self, download_url: str):
+        assert await _urls_read_for({"downloadUrl": download_url}) == [_shares_url(CONTENT_URL)]
 
-        await files[0].download()
-        assert len(urls) == 1
-        assert "/shares/" in urls[0]
-        assert DOWNLOAD_URL not in urls
+    @pytest.mark.asyncio
+    async def test_reads_the_trimmed_link_when_it_is_padded_with_ascii_whitespace(self):
+        assert await _urls_read_for({"downloadUrl": f" \t{LINK} \n"}) == [_shares_url(LINK)]
+
+    @pytest.mark.asyncio
+    async def test_reads_a_bare_https_prefix_as_a_link(self):
+        assert await _urls_read_for({"downloadUrl": "https://"}) == [_shares_url("https://")]
+
+    @pytest.mark.asyncio
+    async def test_reads_a_link_whose_scheme_is_uppercase(self):
+        upper = LINK.replace("https://", "HTTPS://")
+        assert await _urls_read_for({"downloadUrl": upper}) == [_shares_url(upper)]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("scope", ["personal", "groupChat", "channel"])
+    @pytest.mark.parametrize("tenant_id", ["tenant-1", "\u00a0"], ids=["tenant", "non-breaking-space"])
+    async def test_reads_the_content_url_when_the_card_has_a_tenant(self, tenant_id: str, scope: str, caplog):
+        urls = await _urls_read_for({"downloadUrl": LINK, "tenantId": tenant_id}, scope)
+
+        assert urls == [_shares_url(CONTENT_URL)]
+        assert not [r for r in caplog.records if r.levelname == "WARNING"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("tenant_id", ["", " \t", "\v\f\n\r"], ids=["empty", "space-tab", "other-ascii"])
+    async def test_reads_the_link_when_the_cards_tenant_is_empty_after_trimming(self, tenant_id: str):
+        assert await _urls_read_for({"downloadUrl": LINK, "tenantId": tenant_id}) == [_shares_url(LINK)]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("scope", ["personal", "groupChat", "channel"])

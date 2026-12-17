@@ -38,9 +38,9 @@ class IncomingFile:
     unique_id: Optional[str]
     """
     The ODSP/OneDrive identifier for the file when the platform reports it (`content.uniqueId`). Useful for
-    correlation, dedup and logging, but not for retrieval: the Graph fetch resolves bytes from `content_url` through
-    `/shares`, and this value arrives as a GUID, which is a SharePoint `listItemUniqueId` shape rather than a Graph
-    `driveItem.id`. Present only when the wire provided it.
+    correlation, dedup and logging, but not for retrieval: the Graph fetch resolves bytes from the sharing link or
+    `content_url` through `/shares`, and this value arrives as a GUID, which is a SharePoint `listItemUniqueId` shape
+    rather than a Graph `driveItem.id`. Present only when the wire provided it.
     Always `None` for inline images, which are not stored in OneDrive or SharePoint.
     """
 
@@ -89,8 +89,8 @@ class IncomingFile:
     """
     Browsable URL to the file in OneDrive/SharePoint, as sent on the attachment's `content_url`.
 
-    Not fetchable for bytes despite the name, but it is the locator a Graph `/shares` resolution keys off; bytes
-    come from `download()` or `stream()`.
+    Not fetchable for bytes despite the name, but it is the locator a Graph `/shares` resolution keys off when the
+    attachment has no sharing link; bytes come from `download()` or `stream()`.
     For an inline image, it is the image's Bot API location instead.
     """
 

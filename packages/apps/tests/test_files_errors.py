@@ -62,7 +62,17 @@ class TestDownloadErrorGuidance:
         error = FileDownloadError("failed", 500)
 
         assert (error.reason, error.status) == ("failed", 500)
-        assert (error.error_code, error.retry_after) == (None, None)
+        assert (error.error_code, error.retry_after, error.details) == (None, None, None)
+        assert "service said" not in str(error)
+
+    def test_appends_the_services_text_when_given(self):
+        error = FileDownloadError("not_found", 404, error_code="itemNotFound", details="itemNotFound: gone")
+
+        assert error.details == "itemNotFound: gone"
+        assert str(error) == (
+            "cannot download file: the file wasn't found (status 404, code itemNotFound). It may have been deleted or "
+            "moved. (service said: itemNotFound: gone)"
+        )
 
     def test_is_the_runtime_error_these_statuses_raised_before_and_not_a_file_error(self):
         # A service failure wasn't a `FileError` before, so an `except FileError` mustn't start catching it.
@@ -128,7 +138,7 @@ class TestErrorsSurvivePicklingAndCopying:
         [
             FileUrlExpiredError("first_fetch"),
             _sharepoint_token_error("unexpected_activity", "no tenant ID"),
-            FileDownloadError("throttled", 429, error_code="tooManyRequests", retry_after="120"),
+            FileDownloadError("throttled", 429, error_code="tooManyRequests", retry_after="120", details="said so"),
             FileScopeNotSupportedError("groupChat"),
             FileCredentialError("agentic_user", "token request failed"),
             FileAccessError(403, "app", "accessDenied: no access"),
@@ -152,3 +162,9 @@ class TestErrorsSurvivePicklingAndCopying:
         assert str(rebuilt) == str(error)
         assert rebuilt.args == error.args
         assert vars(rebuilt) == vars(error)
+
+    def test_reads_no_details_on_a_download_error_pickled_without_them(self) -> None:
+        error = FileDownloadError("throttled", 429)
+        del error.__dict__["details"]
+
+        assert pickle.loads(pickle.dumps(error)).details is None

@@ -41,7 +41,11 @@ class DownloadedFile:
     """
 
     source_url: str
-    """The URL the bytes were actually fetched from."""
+    """
+    The URL the bytes were fetched from.
+    On an agentic user's turn, when the file is read through its sharing link, the encoded link in the URL is replaced
+    by `u!redacted`.
+    """
 
     def text(self, encoding: str = "utf-8") -> str:
         """
