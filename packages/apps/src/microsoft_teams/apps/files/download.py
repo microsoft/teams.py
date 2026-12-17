@@ -390,8 +390,11 @@ async def open_file_stream(
     in callers.
 
     On an agentic user's turn, a file is read as that user through Graph, by its sharing link when the card has one and
-    otherwise by its `content_url`, in `personal`, `groupChat` and `channel`. On any other turn, a `personal` file is
-    read from its `download_url`. Everything else raises `FileScopeNotSupportedError`.
+    otherwise by its `content_url`, in `personal`, `groupChat` and `channel`.
+    Reading a file through its sharing link adds the agentic user to the people the link gives access to, with the
+    access the link grants (which can include edit), until the file's owner removes it.
+    On any other turn, a `personal` file is read from its `download_url`. Everything else raises
+    `FileScopeNotSupportedError`.
 
     `credential` is the identity used to read the file through Graph. On an agentic user's turn the file is always read
     this way.
