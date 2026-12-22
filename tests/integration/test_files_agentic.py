@@ -7,10 +7,10 @@ Licensed under the MIT License.
 # live Graph. These mirror the .NET SDK's `FilesGraphIntegrationTests`.
 #
 # On an agentic user's turn, the file is read through Graph via its `contentUrl` in personal, group chat and channel
-# scope, and its download URL is never fetched. A file with no `contentUrl` is refused before any request. An agentic
-# user's turn missing its IDs fails before any request rather than reading as the bot. An agentic app instance with no
-# user gets no Graph credential. On any other turn, a file with no download URL is not listed and nothing is sent. The
-# turns through a real app use the app's credentials and read through public Graph, so they are skipped when
+# scope, and a bot card's download URL is left unread. A file with no `contentUrl` is refused before any request. An
+# agentic user's turn missing its IDs fails before any request rather than reading as the bot. An agentic app instance
+# with no user gets no Graph credential. On any other turn, a file with no download URL is not listed and nothing is
+# sent. The turns through a real app use the app's credentials and read through public Graph, so they are skipped when
 # `TEST_GRAPH_BASEURL` names another.
 #
 # On a bot's turn with no SharePoint credential, the file's real SharePoint download URL is read without a token. When
@@ -58,6 +58,7 @@ from microsoft_teams.apps.files.download import (
     SharePointCredential,
     open_file_stream,
 )
+from microsoft_teams.apps.files.graph_share import build_drive_item_content_url
 from microsoft_teams.apps.files_credential import is_agentic_user_turn, select_files_credential
 from microsoft_teams.apps.token_manager import TokenManager
 from microsoft_teams.common.http import ClientOptions, Interceptor, InterceptorRequestContext
@@ -465,13 +466,16 @@ def _require_public_graph() -> None:
 
 
 class _RecordingInterceptor(Interceptor):
-    """Records the host of each request the app's HTTP client sends."""
+    """Records the host of each request the app's HTTP client sends, and how many were Graph `/shares` reads."""
 
     def __init__(self) -> None:
         self.hosts: list[str] = []
+        self.share_reads = 0
 
     def request(self, ctx: InterceptorRequestContext) -> None:
         self.hosts.append(ctx.request.url.host)
+        if ctx.request.url.host == "graph.microsoft.com" and ctx.request.url.path.startswith("/v1.0/shares/"):
+            self.share_reads += 1
 
 
 def _unsigned_jwt(claims: dict[str, str]) -> str:
@@ -488,6 +492,8 @@ class _TurnOutcome:
     listed: int = 0
     byte_count: Optional[int] = None
     read_through_shares: Optional[bool] = None
+    read_content_url: Optional[bool] = None
+    share_reads: int = 0
     matches_seeded_bytes: Optional[bool] = None
     error_type: Optional[type[Exception]] = None
     actor: Optional[str] = None
@@ -530,6 +536,7 @@ async def _run_turn(
 
         outcome.byte_count = len(downloaded.bytes)
         outcome.read_through_shares = "/v1.0/shares/u!" in downloaded.source_url
+        outcome.read_content_url = downloaded.source_url == build_drive_item_content_url(content_url, GRAPH_ROOT)
         if _setup.seeded_bytes is not None:
             outcome.matches_seeded_bytes = downloaded.bytes == _setup.seeded_bytes
 
@@ -558,6 +565,7 @@ async def _run_turn(
     # A fake inbound token. The app's HTTP route validates the real one before it makes this call.
     activity_token = JsonWebToken(value=_unsigned_jwt({"serviceurl": TURN_SERVICE_URL, "tid": TENANT_ID}))
     await app.activity_processor.process_activity(app.plugins, ActivityEvent(body=turn, token=activity_token))
+    outcome.share_reads = recorder.share_reads
     return outcome, recorder.hosts
 
 
@@ -576,7 +584,8 @@ class TestFilesAgentic:
         graph_credential, requests = _agentic_credential()
         sharepoint_credential = _RecordingSharePointCredential()
 
-        # A download URL that answers 401, so the read would fail if it were requested.
+        # The target names a tenant, so it's read as a bot's file card and its download URL is left unread.
+        # This one answers 401, so the read would fail if it were requested.
         download_url = f"{GRAPH_ROOT}/v1.0/me?tempauth=not-a-real-tempauth"
         target = FileFetchTarget(scope=scope, download_url=download_url, content_url=content_url, tenant_id=TENANT_ID)
 
@@ -659,7 +668,7 @@ class TestFilesAgentic:
         await _prepare()
         content_url = _require_file()
 
-        # The `.invalid` host never resolves, so a request to the download URL would fail with a connection error.
+        # Graph can't resolve this sharing link, so the read falls back to the `contentUrl`.
         outcome, hosts = await _run_turn(
             content_url,
             recipient={
@@ -679,10 +688,10 @@ class TestFilesAgentic:
             # Only when the setup wrote the file. It shows the app read this file, which a 200 alone doesn't.
             assert outcome.matches_seeded_bytes is True
 
-        read_through_graph = "graph.microsoft.com" in hosts
-        fetched_download_url = "files.invalid" in hosts
-        assert read_through_graph
-        assert not fetched_download_url
+        # The link read, then the `contentUrl` read; the source is the `contentUrl` read's, not the link's.
+        assert outcome.share_reads == 2
+        assert outcome.read_content_url is True
+        assert "files.invalid" not in hosts
 
         _log.info("an agentic user's turn through a real app read %d bytes through Graph", outcome.byte_count)
 

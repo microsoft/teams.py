@@ -9,8 +9,10 @@ import binascii
 import json
 import logging
 import re
+import weakref
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Literal, Optional, Union, assert_never, cast
 from urllib.parse import parse_qsl, urlsplit
@@ -18,7 +20,7 @@ from urllib.parse import parse_qsl, urlsplit
 import httpx2
 from microsoft_teams.api import Account, ConversationType
 from microsoft_teams.common.http.client_token import Token, resolve_token
-from opentelemetry.trace import Span, SpanKind
+from opentelemetry.trace import Span, SpanKind, Status, StatusCode
 from opentelemetry.util.types import AttributeValue
 
 from ..auth._sharepoint import ClientSecretSharePointTokenError, is_sharepoint_scope
@@ -31,6 +33,7 @@ from ..diagnostics._constants import (
     APP_AUTH_TOKEN_RESULTS,
     APP_FILES_DOWNLOAD_ERROR_REASONS,
     APP_FILES_DOWNLOAD_NO_TOKEN_REASONS,
+    APP_FILES_DOWNLOAD_ROUTES,
     APP_FILES_DOWNLOAD_TOKENS,
     APP_FILES_DOWNLOAD_URL_EXPIRED,
     APP_SPAN_NAMES,
@@ -55,7 +58,7 @@ from .errors import (
     InlineImageAccessError,
     InlineImageTransformationError,
 )
-from .graph_share import build_drive_item_content_url
+from .graph_share import build_drive_item_content_url, encode_sharing_url
 from .types import AttachmentStyle
 
 logger = logging.getLogger(__name__)
@@ -90,6 +93,48 @@ _ERROR_BODY_TIMEOUT_SECONDS = 5.0
 # A JSON content type, including `+json` types and SharePoint's `application/json;odata=…`.
 _JSON_CONTENT_TYPE = re.compile(r"[/+]json\b", re.IGNORECASE)
 
+# Trims ASCII whitespace only: space, tab, line feed, vertical tab, form feed and carriage return.
+_ASCII_WHITESPACE = " \t\n\v\f\r"
+
+# The `Prefer` value sent on every Graph read on an agentic user's turn.
+# `redeemSharingLink` asks Graph to redeem a sharing link for the agentic user.
+# `useGraphUrl` asks Graph to keep the download on a Graph address rather than redirecting to SharePoint, where the
+# tenant supports it.
+# Redeeming adds the agentic user to the file's access list.
+# Graph ignores either value where it does not apply.
+_AGENTIC_USER_GRAPH_PREFER = "redeemSharingLink, useGraphUrl"
+
+# A weak reference to the task sending a file request and its redirects, while it sends.
+_sending_file_request: ContextVar[Optional["weakref.ref[asyncio.Task[Any]]"]] = ContextVar(
+    "_sending_file_request", default=None
+)
+
+
+class _FileRequestLogFilter(logging.Filter):
+    """
+    Drops the records the `httpx2`, `httpcore2.http11` and `httpcore2.http2` loggers write in the task sending a file
+    request, while it sends.
+    Records from other tasks, including tasks and threads started during the send, pass through.
+    A request an interceptor makes inline in the sending task is dropped too.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        sender = _sending_file_request.get()
+        if sender is None:
+            return True
+        try:
+            task = sender()
+            return task is None or task is not asyncio.current_task()
+        except RuntimeError:
+            # A thread with no running event loop, such as one started with `asyncio.to_thread`.
+            return True
+
+
+# A logger's filter sees only the records that logger creates, so each of these loggers gets one.
+_FILE_REQUEST_LOG_FILTER = _FileRequestLogFilter()
+for _logger_name in ("httpx2", "httpcore2.http11", "httpcore2.http2"):
+    logging.getLogger(_logger_name).addFilter(_FILE_REQUEST_LOG_FILTER)
+
 
 @dataclass
 class FileFetchTarget:
@@ -99,11 +144,16 @@ class FileFetchTarget:
     """Conversation scope."""
 
     download_url: Optional[str] = None
-    """Short-lived download URL (personal scope)."""
+    """
+    The attachment's download URL: on a bot's turn, a personal file's short-lived download URL; on an agentic user's
+    turn, the file's sharing link when it is one, read through Graph.
+    """
 
     content_url: Optional[str] = None
     """
-    Browsable URL to the item in OneDrive/SharePoint, used to read it through Graph on an agentic user's turn.
+    Browsable URL to the item in OneDrive/SharePoint.
+    Required on an agentic user's turn: it's read through Graph when there's no sharing link, and after a link read
+    that fails with 400, 403 or 404.
     """
 
     content_type: Optional[str] = None
@@ -120,6 +170,7 @@ class FileFetchTarget:
     """
     The tenant to acquire the SharePoint token for `download_url` in, from the attachment. When absent,
     `SharePointCredential.conversation_tenant_id` is used.
+    On an agentic user's turn, a card that names a tenant is a bot's file card.
     """
 
 
@@ -279,7 +330,11 @@ class OpenedFileStream:
     """The raw response body stream. Uncapped; the caller bounds it."""
 
     source_url: str
-    """The URL the bytes were actually fetched from."""
+    """
+    The URL the bytes were fetched from.
+    On an agentic user's turn, when the file is read through its sharing link, the encoded link in the URL is replaced
+    by `u!redacted`.
+    """
 
     content_type: str
     """MIME type resolved from the response, falling back to the incoming file's."""
@@ -334,9 +389,12 @@ async def open_file_stream(
     Open a byte stream for an inbound file, so every scope's receive path extends this one place rather than branching
     in callers.
 
-    On an agentic user's turn, a file is read as that user through Graph via its `content_url`, in `personal`,
-    `groupChat` and `channel`. On any other turn, a `personal` file is read from its `download_url`. Everything else
-    raises `FileScopeNotSupportedError`.
+    On an agentic user's turn, a file is read as that user through Graph, by its sharing link when the card has one and
+    otherwise by its `content_url`, in `personal`, `groupChat` and `channel`.
+    Reading a file through its sharing link adds the agentic user to the people the link gives access to, with the
+    access the link grants (which can include edit), until the file's owner removes it.
+    On any other turn, a `personal` file is read from its `download_url`. Everything else raises
+    `FileScopeNotSupportedError`.
 
     `credential` is the identity used to read the file through Graph. On an agentic user's turn the file is always read
     this way.
@@ -384,8 +442,8 @@ async def _open_agentic_file_stream(
     credential: GraphCredential,
 ) -> AsyncGenerator[OpenedFileStream]:
     """
-    Read a file on an agentic user's turn, through Graph via its `content_url`, as the agentic user. The bot's
-    SharePoint token is never requested or sent.
+    Read a file on an agentic user's turn, through Graph by its sharing link or its `content_url`, as the agentic user.
+    The bot's SharePoint token is never requested or sent.
     """
     if not is_agentic_user_scope(target.scope):
         raise FileScopeNotSupportedError(target.scope)
@@ -393,8 +451,103 @@ async def _open_agentic_file_stream(
     if not target.content_url:
         raise RuntimeError("cannot download file: no content URL is available")
 
-    async with _open_graph_file_stream(target, target.content_url, client=client, credential=credential) as opened:
+    # The sharing link an agentic user's file is read by: the card's trimmed `download_url`, when it starts with
+    # `https://` in any letter case.
+    # A bot's file card has none: one that names a tenant, or whose `download_url` has a `tempauth` parameter.
+    # Its file is read by `content_url`.
+    tenant_id = (target.tenant_id or "").strip(_ASCII_WHITESPACE)
+    link = (target.download_url or "").strip(_ASCII_WHITESPACE)
+    is_link = not tenant_id and link.lower().startswith("https://") and not _is_pre_authorized_url(link)
+
+    content_url = target.content_url
+
+    async with AsyncExitStack() as stack:
+        with get_tracer().start_as_current_span(
+            APP_SPAN_NAMES.files_download,
+            kind=SpanKind.INTERNAL,
+            record_exception=False,
+            set_status_on_exception=False,
+        ) as span:
+            # The span describes the read that produced the result.
+            outcome: dict[str, AttributeValue] = {}
+
+            async def read(sharing_url: str, route: str) -> OpenedFileStream:
+                attributes: dict[str, AttributeValue] = {APP_ATTRIBUTE_NAMES.files_download_route: route}
+                span_attributes: dict[str, AttributeValue] = {}
+                try:
+                    return await stack.enter_async_context(
+                        _open_graph_file_stream(
+                            target,
+                            sharing_url,
+                            client=client,
+                            credential=credential,
+                            route=route,
+                            attributes=attributes,
+                            span_attributes=span_attributes,
+                        )
+                    )
+                finally:
+                    outcome.clear()
+                    outcome.update(attributes)
+                    outcome.update(span_attributes)
+
+            try:
+                if is_link:
+                    opened = await _read_link_falling_back_to_content_url(read, link, content_url, outcome)
+                else:
+                    opened = await read(content_url, APP_FILES_DOWNLOAD_ROUTES.content_url)
+            except BaseException:
+                # Set without a description; the span records the route, status, error reason and error code.
+                span.set_status(Status(StatusCode.ERROR))
+                raise
+            finally:
+                span.set_attributes(outcome)
+
+        # The span ends here, so it covers the request but not the caller reading the bytes.
         yield opened
+
+
+async def _read_link_falling_back_to_content_url(
+    read: Callable[[str, str], Awaitable[OpenedFileStream]],
+    link: str,
+    content_url: str,
+    outcome: dict[str, AttributeValue],
+) -> OpenedFileStream:
+    """
+    Read a file by its sharing link, and when the link read gets a 400, 403 or 404, by its `content_url` once.
+
+    When both reads fail with a status, the `content_url` read's error is raised, with the link read's error as its
+    cause.
+    """
+    try:
+        return await read(link, APP_FILES_DOWNLOAD_ROUTES.link)
+    except (FileAccessError, FileDownloadError) as error:
+        # Only a 403, or a 400 or 404, falls back to `content_url`.
+        if not (error.status == 403 if isinstance(error, FileAccessError) else error.status in (400, 404)):
+            raise
+        link_error = error
+
+    # Read outside the `except` block, so the `content_url` read's error doesn't chain to the link error twice.
+    answer = (
+        f"status {link_error.status}, code {link_error.error_code}"
+        if link_error.error_code
+        else f"status {link_error.status}"
+    )
+    logger.warning(
+        f"the file's sharing link couldn't be read ({answer}), so the SDK is reading its content_url on the "
+        "developer's behalf"
+    )
+    try:
+        return await read(content_url, APP_FILES_DOWNLOAD_ROUTES.fallback)
+    except (FileAccessError, FileDownloadError) as content_url_error:
+        message = content_url_error.args[0]
+        separator = " " if message.endswith(".") else ". "
+        content_url_error.args = (
+            f"{message}{separator}The file's sharing link was also tried and failed ({answer}); see __cause__.",
+        )
+        raise content_url_error from link_error
+    finally:
+        outcome[APP_ATTRIBUTE_NAMES.files_download_link_status] = link_error.status
 
 
 async def _send_following_https_redirects(http: httpx2.AsyncClient, request: httpx2.Request) -> httpx2.Response:
@@ -410,30 +563,39 @@ async def _send_following_https_redirects(http: httpx2.AsyncClient, request: htt
 
     httpx2 applies `max_redirects` only when it follows redirects itself, so the ceiling is read off the client
     here. A caller who sets their own limit keeps it.
-    """
-    response = await http.send(request, stream=True, follow_redirects=False)
 
-    for _ in range(http.max_redirects):
+    While it runs, the records the `httpx2`, `httpcore2.http11` and `httpcore2.http2` loggers write in this task are
+    dropped.
+    See `_FileRequestLogFilter`.
+    """
+    task = asyncio.current_task()
+    token = _sending_file_request.set(weakref.ref(task) if task else None)
+    try:
+        response = await http.send(request, stream=True, follow_redirects=False)
+
+        for _ in range(http.max_redirects):
+            if not response.is_redirect or response.next_request is None:
+                return response
+
+            next_request = response.next_request
+            if next_request.url.scheme != "https":
+                await response.aclose()
+                raise RuntimeError(
+                    "cannot download file: a redirect destination must use https, got "
+                    f"'{next_request.url.scheme}://{next_request.url.host}'. "
+                    "The file's bytes would cross that hop in the clear."
+                )
+
+            await response.aclose()
+            response = await http.send(next_request, stream=True, follow_redirects=False)
+
         if not response.is_redirect or response.next_request is None:
             return response
 
-        next_request = response.next_request
-        if next_request.url.scheme != "https":
-            await response.aclose()
-            raise RuntimeError(
-                "cannot download file: a redirect destination must use https, got "
-                f"'{next_request.url.scheme}://{next_request.url.host}'. "
-                "The file's bytes would cross that hop in the clear."
-            )
-
         await response.aclose()
-        response = await http.send(next_request, stream=True, follow_redirects=False)
-
-    if not response.is_redirect or response.next_request is None:
-        return response
-
-    await response.aclose()
-    raise RuntimeError("cannot download file: too many redirects")
+        raise RuntimeError("cannot download file: too many redirects")
+    finally:
+        _sending_file_request.reset(token)
 
 
 @asynccontextmanager
@@ -667,7 +829,10 @@ async def _download_url_error(
 
 
 def _download_reason_of(status: int, retry_after: Optional[str]) -> FileDownloadReason:
-    """Why a request whose status isn't a success failed, for any status but a `401` or `403` on a download URL."""
+    """
+    Why a request whose status isn't a success failed, for any status but a `401` or `403` on a download URL or an
+    agentic user's Graph read.
+    """
     if status == 404:
         return "not_found"
 
@@ -720,27 +885,46 @@ async def _open_graph_file_stream(
     *,
     client: Optional[httpx2.AsyncClient],
     credential: Optional[GraphCredential],
+    route: str,
+    attributes: dict[str, AttributeValue],
+    span_attributes: dict[str, AttributeValue],
 ) -> AsyncGenerator[OpenedFileStream]:
     """
     Fetch bytes by resolving the item through Graph's `/shares` endpoint.
 
     Unlike a personal pre-authorized `download_url`, which is fetched without a token when none can be acquired, this is
     an ordinary authenticated Graph call and fails without a bearer token.
+
+    `route` says which read this is: the `link` route reads the attachment's sharing link, any other its `content_url`.
+    The request is counted with `attributes`; the service's error code goes in `span_attributes`, which only the span
+    records.
     """
     actor = credential.actor if credential else None
-    token, token_failure, unexpected_activity = await _try_resolve_token(credential)
-
-    if unexpected_activity:
-        error = FileCredentialError(actor, token_failure)
-        error.args = (f"cannot fetch file bytes through Graph: unexpected activity: {token_failure}",)
-        raise error
+    token: Optional[str] = None
+    token_error: Optional[FileCredentialError] = None
+    if credential is not None:
+        try:
+            token = await credential.token()
+        except Exception as err:  # noqa: BLE001 - any acquisition failure surfaces as a FileCredentialError
+            failure = str(err)
+            logger.debug(f"could not acquire a Graph token: {failure}")
+            token_error = FileCredentialError(actor, failure)
+            if isinstance(err, UnexpectedActivityError):
+                token_error.args = (f"cannot fetch file bytes through Graph: unexpected activity: {failure}",)
+            else:
+                reason = "cannot fetch file bytes through Graph: the agentic user's token could not be acquired"
+                token_error.args = (f"{reason} ({failure})" if failure else reason,)
+    if token_error is not None:
+        raise token_error
 
     # Detectable before any HTTP call, so a missing consent names itself instead of arriving as an opaque Graph 401.
     if not token or _carries_no_graph_permissions(token):
-        raise FileCredentialError(actor, token_failure)
+        raise FileCredentialError(actor)
 
     base_url_root = (credential.base_url_root if credential else None) or "https://graph.microsoft.com"
     url = build_drive_item_content_url(sharing_url, base_url_root)
+    is_link = route == APP_FILES_DOWNLOAD_ROUTES.link
+    source_url = url.replace(encode_sharing_url(sharing_url), "u!redacted") if is_link else url
     logger.debug(f"resolving bytes through Graph /shares as '{actor}'")
 
     owns_client = client is None
@@ -749,28 +933,73 @@ async def _open_graph_file_stream(
     try:
         # Authentication belongs to the branch, never the downloader: each path sends its own token, or none, and
         # this one requires the Graph token.
-        request = http.build_request("GET", url, headers={"Authorization": f"Bearer {token}"})
-        response = await _send_following_https_redirects(http, request)
+        request = http.build_request(
+            "GET", url, headers={"Authorization": f"Bearer {token}", "Prefer": _AGENTIC_USER_GRAPH_PREFER}
+        )
+        try:
+            response = await _send_following_https_redirects(http, request)
+        except BaseException as error:
+            attributes[APP_ATTRIBUTE_NAMES.files_download_error_reason] = (
+                APP_FILES_DOWNLOAD_ERROR_REASONS.cancelled
+                if isinstance(error, asyncio.CancelledError)
+                else APP_FILES_DOWNLOAD_ERROR_REASONS.network
+            )
+            record_files_download_request(attributes)
+            raise
+
+        attributes[APP_ATTRIBUTE_NAMES.http_response_status_code] = response.status_code
 
         try:
-            if response.status_code in (401, 403):
-                # An unconsented scope, a file never shared with this identity, and a drive item that does not exist
-                # are all 403, differing only in message text. The SDK cannot branch on that, but the developer can
-                # read it, so it is carried rather than dropped.
-                raise FileAccessError(response.status_code, actor, await _read_service_error(response))
+            # Counted once the status is known, also when the caller is cancelled while the error body is read.
+            try:
+                if response.status_code in (401, 403):
+                    # An unconsented scope, a file never shared with this identity, and a drive item that does not
+                    # exist are all 403, differing only in message text. The SDK cannot branch on that, but the
+                    # developer can read it, so it is carried rather than dropped.
+                    body = await _read_error_body(response)
+                    details = _service_text_of(body, sharing_url, str(response.url))
+                    error_code = _graph_error_code_of(body)
+                    attributes[APP_ATTRIBUTE_NAMES.files_download_error_reason] = (
+                        APP_FILES_DOWNLOAD_ERROR_REASONS.refused
+                    )
+                    if error_code:
+                        span_attributes[APP_ATTRIBUTE_NAMES.files_download_error_code] = error_code
+                    if response.status_code == 401 and _origin_of(str(response.url)) != _origin_of(url):
+                        # Graph redirected the read, and the host it redirected to refused it.
+                        raise FileAccessError(
+                            401,
+                            actor,
+                            details,
+                            error_code=error_code,
+                            message=(
+                                "cannot fetch file bytes through Graph: the redirect to SharePoint was refused for the "
+                                "agentic user. The tenant may have turned off pre-authenticated download URLs"
+                            ),
+                        )
+                    raise FileAccessError(response.status_code, actor, details, error_code=error_code)
 
-            if not response.is_success:
-                # Carry Graph's own text and name the identity, as the 401/403 arm does. An unexpected status here is
-                # often diagnosable only from the service message, so dropping it leaves a bare status code.
-                details = await _read_service_error(response)
-                message = (
-                    f"failed to download file through Graph as '{actor or 'app'}': "
-                    f"{response.status_code} {response.reason_phrase}"
-                ).strip()
-                raise RuntimeError(f"{message} ({details})" if details else message)
+                if not response.is_success:
+                    # An unexpected status here is often diagnosable only from the service message, so Graph's own text
+                    # is carried as the 401/403 arm does.
+                    body = await _read_error_body(response)
+                    retry_after = _retry_after_of(response)
+                    reason = _download_reason_of(response.status_code, retry_after)
+                    error_code = _graph_error_code_of(body)
+                    attributes[APP_ATTRIBUTE_NAMES.files_download_error_reason] = _download_reason_attribute(reason)
+                    if error_code:
+                        span_attributes[APP_ATTRIBUTE_NAMES.files_download_error_code] = error_code
+                    raise FileDownloadError(
+                        reason,
+                        response.status_code,
+                        error_code=error_code,
+                        retry_after=retry_after,
+                        details=_service_text_of(body, sharing_url, str(response.url)),
+                    )
+            finally:
+                record_files_download_request(attributes)
 
             content_type = response.headers.get("content-type") or target.content_type or "application/octet-stream"
-            yield OpenedFileStream(chunks=response.aiter_bytes(), source_url=url, content_type=content_type)
+            yield OpenedFileStream(chunks=response.aiter_bytes(), source_url=source_url, content_type=content_type)
         finally:
             await response.aclose()
     finally:
@@ -902,6 +1131,41 @@ def _extract_service_error(raw: Optional[str]) -> Optional[str]:
     return _truncate(raw)
 
 
+def _service_text_of(raw: Optional[str], read_url: str, answered_url: str) -> Optional[str]:
+    """
+    The service's text from an error body.
+    Any address on the read URL's host or on the host that answered, and any encoded sharing link, are replaced by
+    `redacted`.
+    """
+    text = _extract_service_error(raw)
+    if not text:
+        return text
+
+    redacted = re.sub(r"u![A-Za-z0-9_-]+", "redacted", text)
+    for url in (read_url, answered_url):
+        try:
+            host = urlsplit(url).hostname
+        except ValueError:
+            host = None
+        if not host:
+            continue
+        if ":" in host:
+            host = f"[{host}]"
+        # A slash may arrive JSON-escaped when the body was too long to parse.
+        address = re.compile(rf"https?:\\?/\\?/{re.escape(host)}[^\s\"<>]*", re.IGNORECASE)
+        redacted = address.sub("redacted", redacted)
+    return redacted
+
+
+_GRAPH_ERROR_CODE = re.compile(r"[A-Za-z0-9._-]{1,64}")
+
+
+def _graph_error_code_of(raw: Optional[str]) -> Optional[str]:
+    """The `error.code` from a Graph error envelope when it is an identifier, such as `accessDenied`, or `None`."""
+    code = _extract_service_error_code(raw)
+    return code if code and _GRAPH_ERROR_CODE.fullmatch(code) else None
+
+
 def _extract_service_error_code(raw: Optional[str]) -> Optional[str]:
     """The `error.code` from a JSON error envelope, or `None` when the body is not one."""
     if not raw:
@@ -922,28 +1186,6 @@ def _truncate(text: str) -> Optional[str]:
     if not collapsed:
         return None
     return collapsed[:_ERROR_BODY_LIMIT] + "..." if len(collapsed) > _ERROR_BODY_LIMIT else collapsed
-
-
-async def _try_resolve_token(
-    credential: Optional[GraphCredential],
-) -> tuple[Optional[str], Optional[str], bool]:
-    """
-    Resolve a Graph token without raising, returning the token, the reason acquisition raised when it did, and whether
-    that was because the activity isn't one Teams sends.
-
-    On the expiry path the caller already holds a more precise error, so an acquisition failure must leave it intact
-    rather than surfacing as an unrelated exception. The reason is returned rather than only logged because an
-    acquisition that threw is not the same as an identity with no permissions, and the guidance differs.
-    """
-    if credential is None:
-        return None, None, False
-
-    try:
-        return await credential.token(), None, False
-    except Exception as err:  # noqa: BLE001 - any acquisition failure degrades to "no token", by design
-        failure = str(err)
-        logger.debug(f"could not acquire a Graph token: {failure}")
-        return None, failure, isinstance(err, UnexpectedActivityError)
 
 
 _NO_CREDENTIAL_PASSED = "no SharePoint credential was passed"
@@ -1105,7 +1347,7 @@ def _origin_of(url: str) -> str:
 
 
 def _is_pre_authorized_url(url: str) -> bool:
-    """Whether a download URL is pre-authorized, read from its query. Only this is recorded, never the URL."""
+    """Whether a download URL has a `tempauth` query parameter, read from its query."""
     try:
         query = urlsplit(url).query
     except ValueError:

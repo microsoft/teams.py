@@ -46,9 +46,13 @@ class FilesAccessor:
     "Files" is a filter over the raw `ctx.activity.attachments` array. Uploaded files arrive as attachments where
     `content_type` is `file.download.info`, carrying file metadata rather than the bytes themselves. The metadata
     names where the bytes live: a `download_url`, a `content_url` that locates the item so Graph can resolve it, or
-    both. On an agentic user's turn, a file is read through Graph via its `content_url`. On any other turn, it is read
-    from its `download_url`, so a file without one is not listed. What matters is how the content arrived, not the
-    file's MIME type, so any file type (pdf, docx, png, etc.) sent as an uploaded file is listed.
+    both. On an agentic user's turn a file is read through Graph, by the sharing link in its `download_url` when there
+    is one and otherwise by its `content_url`.
+    Reading a file through its sharing link adds the agentic user to the people the link gives access to, with the
+    access the link grants (which can include edit), until the file's owner removes it.
+    On any other turn, it is read from its `download_url`, so a file without one is not listed. What matters is how the
+    content arrived, not the file's MIME type, so any file type (pdf, docx, png, etc.) sent as an uploaded file is
+    listed.
 
     Images pasted inline into the message are included, with `IncomingFile.attachment_style` set to `inlineImage`. An
     inline image not hosted on the activity's service URL is skipped with a warning. See `AttachmentStyle` for image
@@ -215,7 +219,7 @@ class FilesAccessor:
         content_url = attachment.content_url
         name = attachment.name
 
-        # On an agentic user's turn a file is read through Graph via its `content_url`, so it is listed only where
+        # On an agentic user's turn a file is read through Graph and needs a `content_url`, so it is listed only where
         # `is_agentic_user_scope` allows: the dispatcher applies the same check, so a handle surfaced here cannot then
         # fail at `download()` on scope. Content that failed to parse is skipped: it is a broken attachment, and
         # resolving it would spend a Graph credential on a payload the SDK has already judged untrustworthy.

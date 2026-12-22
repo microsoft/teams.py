@@ -24,9 +24,9 @@ class FileError(Exception):
     could not be converted.
 
     Lets a caller catch those with one `except` clause, so a new one can be added without callers changing. A
-    transport or service failure, such as a Graph 5xx, is not one of these. A download URL's response with another
-    error status raises `FileDownloadError`, which is a `RuntimeError`, a Graph read's or an inline image's raises a
-    plain `RuntimeError`, and a network failure surfaces as the HTTP client's own error.
+    transport or service failure, such as a Graph 5xx, is not one of these. A download URL's or a Graph read's response
+    with another error status raises `FileDownloadError`, which is a `RuntimeError`, an inline image's raises a plain
+    `RuntimeError`, and a network failure surfaces as the HTTP client's own error.
     """
 
     def __reduce__(self) -> tuple[Any, ...]:
@@ -128,8 +128,8 @@ Why a sent download request failed. See `FileDownloadError`.
 
 class FileDownloadError(RuntimeError):
     """
-    Raised when a request for a personal file's download URL was sent and got a status that isn't a success, other
-    than a `401` or `403`, which raises `FileUrlExpiredError` or `FileAccessError`.
+    Raised when a request for a personal file's download URL, or an agentic user's Graph read, was sent and got a
+    status that isn't a success, other than a `401` or `403`, which raises `FileUrlExpiredError` or `FileAccessError`.
 
     A `RuntimeError`, which is what these statuses raised before, so an existing `except RuntimeError` still catches
     them. Like any other service failure, it isn't a `FileError`. Network failures aren't wrapped. They surface as the
@@ -148,6 +148,15 @@ class FileDownloadError(RuntimeError):
     retry_after: Optional[str]
     """The `Retry-After` header's value, either seconds or an HTTP date, when it was given."""
 
+    details: Optional[str] = None
+    """
+    What the service said, truncated, on an agentic user's Graph read.
+    Any address on the read URL's host or on the host that answered, and any `u!` encoded link in it, are replaced by
+    `redacted`.
+    Also appended to the message.
+    `None` on a download URL read.
+    """
+
     def __init__(
         self,
         reason: FileDownloadReason,
@@ -155,12 +164,15 @@ class FileDownloadError(RuntimeError):
         *,
         error_code: Optional[str] = None,
         retry_after: Optional[str] = None,
+        details: Optional[str] = None,
     ) -> None:
-        super().__init__(_download_message(reason, status, error_code, retry_after))
+        message = _download_message(reason, status, error_code, retry_after)
+        super().__init__(f"{message} (service said: {details})" if details else message)
         self.reason = reason
         self.status = status
         self.error_code = error_code
         self.retry_after = retry_after
+        self.details = details
 
     def __reduce__(self) -> tuple[Any, ...]:
         # Not a `FileError`, so it doesn't inherit that `__reduce__`, and needs it for the same reason.
@@ -237,7 +249,9 @@ class FileAccessError(FileError):
 
     details: Optional[str]
     """
-    What the storage service itself said, verbatim and truncated, when it said anything.
+    What the storage service itself said, truncated, when it said anything.
+    On an agentic user's Graph read, any address on the read URL's host or on the host that answered, and any `u!`
+    encoded link in it, are replaced by `redacted`.
 
     A `403` covers an unconsented scope, a file the identity was never granted, and a drive item that does not exist,
     which are indistinguishable on the wire: Graph answers all three with `403`, because telling an unauthorized
@@ -247,8 +261,8 @@ class FileAccessError(FileError):
 
     error_code: Optional[str]
     """
-    The service's error code, from a JSON error body's `error.code`. Set only when SharePoint refused a download URL
-    and said one.
+    The service's error code, from a JSON error body's `error.code`, when the refusal's body had one: SharePoint
+    refusing a download URL, or an agentic user's Graph read refused by Graph or, after Graph's redirect, by SharePoint.
     """
 
     def __init__(
@@ -447,7 +461,8 @@ def _download_message(
     """
     Say what a failed download request means. Exhaustive for the same reason as `_describe_actor`.
 
-    Never the URL or the response body: telemetry records this message on the download span.
+    Never the URL or the response body: telemetry records a download URL read's message on the download span. An
+    agentic user's Graph read appends the service's text from `details` in the constructor.
     """
     answer = f"status {status}, code {error_code}" if error_code else f"status {status}"
     prefix = "cannot download file"

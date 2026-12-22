@@ -780,6 +780,7 @@ class TestAStatusThatIsntASuccess:
         assert error.error_code == code
         assert f"(status {status}, code {code})" in str(error)
         assert SERVICE_MESSAGE not in str(error)
+        assert error.details is None
         assert (responder.body.read, responder.body.closed) == (True, True)
         assert _download_span(tracer).attributes["files.download.error_code"] == code
 
