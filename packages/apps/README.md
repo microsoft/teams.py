@@ -39,6 +39,34 @@ async def handle_message(ctx: ActivityContext[MessageActivity]):
 await app.start()
 ```
 
+## Handling membership updates
+
+`@app.on_members_added` and `@app.on_members_removed` match nonempty member
+lists, even in a personal or group chat without a `channelData.eventType`.
+The list can include the bot itself. To welcome only other members, compare
+their IDs with the activity recipient's ID.
+
+```python
+from microsoft_teams.api import ConversationUpdateActivity
+from microsoft_teams.apps import ActivityContext, App
+
+app = App()
+
+@app.on_members_added
+async def welcome(ctx: ActivityContext[ConversationUpdateActivity]) -> None:
+    members = ctx.activity.members_added or []
+    if any(member.id != ctx.activity.recipient.id for member in members):
+        await ctx.send("Welcome!")
+    await ctx.next()
+```
+
+A single update can match multiple handlers. For example, an update with
+`membersAdded` and the event type `channelMemberAdded` also matches
+`@app.on_channel_member_added` and `@app.on_conversation_update`.
+Handlers run in registration order. Call `await ctx.next()` to continue to
+the next match. Returning without that call stops the chain, even when a
+more specific handler also matches.
+
 ## Unauthenticated Requests
 
 For local development only, JWT validation can be disabled explicitly:
