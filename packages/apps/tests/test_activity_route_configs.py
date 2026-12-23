@@ -3,15 +3,22 @@ Copyright (c) Microsoft Corporation. All rights reserved.
 Licensed under the MIT License.
 """
 
+from typing import Awaitable, Callable
+from unittest.mock import MagicMock
+
 import pytest
 from microsoft_teams.api import (
     Account,
+    ActivityBase,
     ActivityTypeAdapter,
     ConversationAccount,
     ConversationChannelData,
+    ConversationReference,
     ConversationUpdateActivity,
     InstalledUpgradeActivity,
 )
+from microsoft_teams.api.auth.cloud_environment import PUBLIC
+from microsoft_teams.apps import ActivityContext, App
 from microsoft_teams.apps.routing.activity_route_configs import ACTIVITY_ROUTES
 
 
@@ -99,3 +106,67 @@ def test_install_upgrade_route() -> None:
     assert not ACTIVITY_ROUTES["install.add"].selector(activity)
     assert not ACTIVITY_ROUTES["install.remove"].selector(activity)
     assert not ACTIVITY_ROUTES["members_added"].selector(activity)
+
+
+@pytest.mark.parametrize(
+    ("event", "expected"),
+    [
+        ({"membersAdded": [{"id": "new"}]}, ["members_added"]),
+        ({"membersRemoved": [{"id": "old"}]}, ["members_removed"]),
+        ({"channelData": {"eventType": "channelShared"}}, ["channel_shared"]),
+        ({"channelData": {"eventType": "channelUnshared"}}, ["channel_unshared"]),
+        ({"channelData": {"eventType": "channelMemberAdded"}}, ["channel_member_added"]),
+        ({"channelData": {"eventType": "channelMemberRemoved"}}, ["channel_member_removed"]),
+        ({"channelData": {"eventType": "teamMemberAdded"}}, ["team_member_added"]),
+        ({"channelData": {"eventType": "teamMemberRemoved"}}, ["team_member_removed"]),
+        ({"type": "installationUpdate", "action": "upgrade"}, ["install_upgrade"]),
+        (
+            {"membersAdded": [{"id": "new"}], "channelData": {"eventType": "channelMemberAdded"}},
+            ["members_added", "channel_member_added"],
+        ),
+        ({"channelData": {"eventType": "channelCreated"}}, []),
+    ],
+)
+@pytest.mark.asyncio
+async def test_app_dispatches_update_handlers(event: dict[str, object], expected: list[str]) -> None:
+    app = App(client_id="test-client-id", client_secret="test-secret")
+    calls: list[str] = []
+
+    def record(name: str) -> Callable[[ActivityContext[ConversationUpdateActivity]], Awaitable[None]]:
+        async def handler(ctx: ActivityContext[ConversationUpdateActivity]) -> None:
+            calls.append(name)
+            await ctx.next()
+
+        return handler
+
+    async def upgraded(ctx: ActivityContext[InstalledUpgradeActivity]) -> None:
+        calls.append("install_upgrade")
+        await ctx.next()
+
+    app.on_members_added()(record("members_added"))
+    app.on_members_removed()(record("members_removed"))
+    app.on_channel_shared()(record("channel_shared"))
+    app.on_channel_unshared()(record("channel_unshared"))
+    app.on_channel_member_added()(record("channel_member_added"))
+    app.on_channel_member_removed()(record("channel_member_removed"))
+    app.on_team_member_added()(record("team_member_added"))
+    app.on_team_member_removed()(record("team_member_removed"))
+    app.on_install_upgrade()(upgraded)
+
+    payload = _conversation_update_activity().model_dump(by_alias=True, exclude_none=True)
+    activity = ActivityTypeAdapter.validate_python({**payload, **event})
+    context = ActivityContext[ActivityBase](
+        activity=activity,
+        app_id="test-client-id",
+        storage=MagicMock(),
+        api=MagicMock(),
+        user_token=None,
+        conversation_ref=MagicMock(spec=ConversationReference),
+        is_signed_in=True,
+        connection_name="default_connection",
+        app_token=lambda: None,
+        cloud=PUBLIC,
+    )
+    handlers = app.router.select_handlers(activity)
+    await app.activity_processor.execute_middleware_chain(context, handlers)
+    assert calls == expected
