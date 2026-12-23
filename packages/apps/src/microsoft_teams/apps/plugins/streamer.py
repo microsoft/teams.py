@@ -125,7 +125,9 @@ class StreamerProtocol(Protocol):
         For other failures, such as network errors or HTTP 404, 429, or 5xx responses, buffered content is kept.
         The next emit() or update() retries the buffered response.
         If a failure remains before a stream ID exists, close() makes one final start attempt using the retry policy.
-        Overlapping close calls share that final start attempt.
+        Overlapping close calls share that final start attempt and any in-flight final send.
+        An HTTP 400 is never retried. A retried final that Teams reports as already completed succeeds.
+        If a failed start prevents delivery of a card-only final, the raised error includes a delivery note.
         If that attempt fails, close() raises the latest error.
         At the 30-second deadline, close() raises a recorded start failure or otherwise returns None.
         The deadline does not cancel the in-flight request.
