@@ -7,6 +7,7 @@ Licensed under the MIT License.
 import asyncio
 import json
 import logging
+import traceback
 import warnings
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -1125,9 +1126,13 @@ class TestHttpStream:
         with pytest.raises(HTTPStatusError):
             await http_stream._pending
         try:
-            with pytest.raises(HTTPStatusError) as caught:
-                await asyncio.wait_for(http_stream.close(), timeout=2)
-            assert caught.value is error
+            depths = []
+            for _ in range(3):
+                with pytest.raises(HTTPStatusError) as caught:
+                    await asyncio.wait_for(http_stream.close(), timeout=2)
+                assert caught.value is error
+                depths.append(len(traceback.extract_tb(error.__traceback__)))
+            assert len(set(depths)) == 1, depths
             create.assert_awaited_once()
             if queued:
                 assert http_stream._timeout.when() > asyncio.get_running_loop().time() + 55

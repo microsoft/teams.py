@@ -276,7 +276,8 @@ class HttpStream(StreamerProtocol):
                 if self._retired or cycle != self._cycle_id:
                     return
                 if self._id and self._throttle and self._throttle[0] >= deadline:
-                    raise self._throttle[1]
+                    # Repeated close calls must not retain every earlier caller on the cached error.
+                    raise self._throttle[1].with_traceback(None)
                 if not self._queue and self._id and not self._lock.locked():
                     return
                 if not self._lock.locked() and self._pending is None:
@@ -446,12 +447,12 @@ class HttpStream(StreamerProtocol):
         if self._throttle is not None:
             resume_at, error = self._throttle
             if resume_at >= deadline:
-                raise error
+                raise error.with_traceback(None)
             remaining = resume_at - loop.time()
             if remaining > 0:
                 await asyncio.sleep(remaining)
                 if cycle != self._cycle_id or loop.time() >= deadline:
-                    raise error
+                    raise error.with_traceback(None)
             self._throttle = None
 
         failure: Optional[Exception] = None
