@@ -34,6 +34,7 @@ from .plugins.streamer import (
 from .utils import RetryOptions, retry
 
 logger = logging.getLogger(__name__)
+_STREAM_TIMEOUT = 30.0
 
 
 class _StopRetry(Exception):
@@ -120,7 +121,7 @@ class HttpStream(StreamerProtocol):
         self._lock = asyncio.Lock()
         self._timeout: Optional[asyncio.TimerHandle] = None
         self._pending: Optional[asyncio.Task[None]] = None
-        self._total_wait_timeout: float = 30.0
+        self._total_wait_timeout: float = _STREAM_TIMEOUT
         self._state_changed = asyncio.Event()
 
         self._timed_out = False
@@ -288,9 +289,17 @@ class HttpStream(StreamerProtocol):
             error = self._first_request_failure
             if error is None:
                 return False
-            self._reset_current_stream()
-            self._retired = True
+            self._retire_failed_start(error)
         raise error
+
+    def _retire_failed_start(self, error: Exception) -> None:
+        if not self._text and (
+            (self._final_activity and self._final_activity.attachments)
+            or any(isinstance(item, MessageActivityInput) and item.attachments for item in self._queue)
+        ):
+            error.add_note("The final card was not delivered because the stream could not start.")
+        self._reset_current_stream()
+        self._retired = True
 
     async def close(self) -> Optional[SentActivity]:
         """
@@ -306,7 +315,7 @@ class HttpStream(StreamerProtocol):
         If a failed start prevents delivery of a card-only final, the raised error includes a delivery note.
         If that attempt fails, close() raises the latest error.
         At the 30-second deadline, close() raises a recorded start failure or otherwise returns None.
-        The deadline does not cancel the in-flight request.
+        Each send has its own 30-second retry budget. Neither deadline cancels an in-flight request.
         If no failure is recorded by then, close() stops.
         A failure recorded later is retried by the next emit() or update() with the buffered response.
         Reporting a failed start discards its buffered content.
@@ -349,13 +358,7 @@ class HttpStream(StreamerProtocol):
                 return None
         if self._first_request_failure is not None:
             error = self._first_request_failure
-            if not self._text and (
-                (self._final_activity and self._final_activity.attachments)
-                or any(isinstance(item, MessageActivityInput) and item.attachments for item in self._queue)
-            ):
-                error.add_note("The final card was not delivered because the stream could not start.")
-            self._reset_current_stream()
-            self._retired = True
+            self._retire_failed_start(error)
             raise error
         has_content = (
             self._text != ""
@@ -375,8 +378,9 @@ class HttpStream(StreamerProtocol):
     def _final_done(self, task: asyncio.Task[Optional[SentActivity]]) -> None:
         if self._final_send is task:
             self._final_send = None
-        if not task.cancelled():
-            task.exception()  # The only waiter may have been cancelled.
+        # The only waiter may have been cancelled.
+        if not task.cancelled() and (error := task.exception()) is not None:
+            logger.error("Stream final send failed", exc_info=error)
 
     async def _finish(self, cycle: int) -> Optional[SentActivity]:
         if cycle != self._cycle_id:
@@ -461,6 +465,7 @@ class HttpStream(StreamerProtocol):
             return await retry(
                 attempt,
                 options=options or RetryOptions(),
+                deadline=asyncio.get_running_loop().time() + _STREAM_TIMEOUT,
                 non_retryable=(TerminalStreamError, PlanConflictStreamError, _StopRetry),
             )
         except _StopRetry as ended:

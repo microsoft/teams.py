@@ -66,8 +66,10 @@ def _retry_after(error: Exception) -> float:
         return 0
     try:
         if value.isascii() and value.isdecimal():
-            return float(int(value))
+            return float(value)
         when = parsedate_to_datetime(value)
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
         return (when - datetime.now(timezone.utc)).total_seconds()
     except (ValueError, TypeError, OverflowError):
         return 0
@@ -77,7 +79,10 @@ async def retry(
     factory: Callable[[], Awaitable[T]],
     options: Optional[RetryOptions] = None,
     non_retryable: tuple[type[BaseException], ...] = (),
+    *,
+    deadline: Optional[float] = None,
 ) -> T:
+    """Retry until attempts run out or the next attempt cannot start before the loop deadline."""
     options = options or RetryOptions()
     max_attempts = options.max_attempts
     base_delay = options.delay
@@ -107,8 +112,13 @@ async def retry(
             # Apply jitter
             jittered_delay = max(_apply_jitter(capped_delay, jitter_type, previous_delay), _retry_after(err))
 
+            # Never shorten a server-specified minimum to fit the remaining budget.
+            if deadline is not None and asyncio.get_running_loop().time() + jittered_delay >= deadline:
+                raise
             logger.debug(f"Delaying {jittered_delay:.2f}s before retry (attempt {attempt_number})...")
             await asyncio.sleep(jittered_delay)
+            if deadline is not None and asyncio.get_running_loop().time() >= deadline:
+                raise
             logger.debug("Retrying...")
 
             return await retry(
@@ -122,6 +132,7 @@ async def retry(
                     attempt_number=attempt_number + 1,  # Increment attempt number
                 ),
                 non_retryable=non_retryable,
+                deadline=deadline,
             )
         logger.error("Final attempt failed.", exc_info=err)
         raise

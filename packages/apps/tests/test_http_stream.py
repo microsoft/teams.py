@@ -1085,6 +1085,73 @@ class TestHttpStream:
                     delay.assert_not_awaited()
                     assert len(requests) == 2
 
+    @pytest.mark.parametrize("final", [False, True])
+    async def test_retry_after_exceeding_stream_budget(self, http_stream, mock_api_client, final):
+        http_stream.emit("Answer")
+        await http_stream._pending
+        error = _http_error(429)
+        error.response.headers["Retry-After"] = "60"
+        create = AsyncMock(side_effect=error)
+        mock_api_client.conversations.create_activity = create
+        with patch("microsoft_teams.apps.utils.retry.asyncio.sleep", new_callable=AsyncMock) as delay:
+            with pytest.raises(HTTPStatusError) as caught:
+                if final:
+                    await http_stream.close()
+                else:
+                    http_stream.emit(" more")
+                    await http_stream._pending
+            assert caught.value is error
+            delay.assert_not_awaited()
+            create.assert_awaited_once()
+
+    async def test_cancelled_waiter_logs_failed_final(self, http_stream, mock_api_client, caplog):
+        http_stream.emit("Answer")
+        await http_stream._pending
+        sending = asyncio.Event()
+        release = asyncio.Event()
+        error = _http_error(400)
+
+        async def send(conversation_id, activity):
+            sending.set()
+            await release.wait()
+            raise error
+
+        mock_api_client.conversations.create_activity = AsyncMock(side_effect=send)
+        waiter = asyncio.create_task(http_stream.close())
+        await asyncio.wait_for(sending.wait(), timeout=1)
+        final = http_stream._final_send
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        release.set()
+        await asyncio.wait_for(asyncio.wait([final]), timeout=1)
+        assert any(record.exc_info and record.exc_info[1] is error for record in caplog.records)
+
+    async def test_card_delivery_note_on_start_timeout(self, http_stream, mock_api_client):
+        error = ConnectionError("offline")
+        create = AsyncMock(side_effect=error)
+        mock_api_client.conversations.create_activity = create
+        http_stream.update("Working")
+        with patch("microsoft_teams.apps.utils.retry.asyncio.sleep", new_callable=AsyncMock):
+            await http_stream._pending
+        release = asyncio.Event()
+
+        async def replay(conversation_id, activity):
+            await release.wait()
+            return SentActivity(id="stream", activity_params=activity)
+
+        create.side_effect = replay
+        http_stream._total_wait_timeout = 0.05
+        http_stream.emit(MessageActivityInput().add_card(AdaptiveCard(body=[TextBlock(text="Final")])))
+        try:
+            with pytest.raises(ConnectionError) as caught:
+                await http_stream.close()
+            assert caught.value is error
+            assert "card was not delivered" in " ".join(caught.value.__notes__)
+        finally:
+            release.set()
+            await asyncio.gather(*http_stream._flush_tasks)
+
     async def test_bad_request_final_is_not_retried(self, http_stream, mock_api_client):
         http_stream.emit("Answer")
         await http_stream._pending

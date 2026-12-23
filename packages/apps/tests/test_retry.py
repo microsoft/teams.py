@@ -45,9 +45,12 @@ class TestRetryOptions:
 class TestRetry:
     """Test retry functionality."""
 
-    @pytest.mark.parametrize("value", ["10", "invalid", "", "date"])
+    @pytest.mark.parametrize("value", ["10", "invalid", "", "date", "asctime"])
     async def test_retry_after_is_a_minimum_delay(self, value):
-        if value == "date":
+        is_date = value in ("asctime", "date")
+        if value == "asctime":
+            value = (datetime.now(timezone.utc) + timedelta(seconds=60)).strftime("%a %b %d %H:%M:%S %Y")
+        elif value == "date":
             value = format_datetime(datetime.now(timezone.utc) + timedelta(seconds=60), usegmt=True)
         error = HTTPStatusError(
             "busy",
@@ -58,10 +61,28 @@ class TestRetry:
         with patch("microsoft_teams.apps.utils.retry.asyncio.sleep", new_callable=AsyncMock) as sleep:
             assert await retry(send, RetryOptions(jitter_type="none", max_delay=1)) == "done"
         sleep.assert_awaited_once()
-        if value.endswith("GMT"):
+        if is_date:
             assert 55 < sleep.await_args.args[0] <= 60
         else:
             sleep.assert_awaited_once_with(10 if value == "10" else 0.5)
+
+    async def test_retry_deadline_is_shared_across_attempts(self):
+        error = HTTPStatusError(
+            "busy",
+            request=Request("POST", "https://example.com"),
+            response=Response(429, headers={"Retry-After": "20"}),
+        )
+        send = AsyncMock(side_effect=error)
+        with (
+            patch("microsoft_teams.apps.utils.retry.asyncio.get_running_loop") as loop,
+            patch("microsoft_teams.apps.utils.retry.asyncio.sleep", new_callable=AsyncMock) as sleep,
+        ):
+            loop.return_value.time.side_effect = [0, 20, 20]
+            with pytest.raises(HTTPStatusError) as caught:
+                await retry(send, deadline=30)
+        assert caught.value is error
+        assert send.await_count == 2
+        sleep.assert_awaited_once_with(20)
 
     @pytest.mark.asyncio
     async def test_success_on_first_attempt(self):
