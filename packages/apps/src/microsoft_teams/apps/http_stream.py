@@ -229,8 +229,12 @@ class HttpStream(StreamerProtocol):
         self._queue.append(activity)
 
         if not self._pending and not self._timeout:
-            # Schedule a flush immediately when no timeout is set (first emit)
-            self._schedule_flush()
+            # Keep late arrivals queued until Retry-After expires, just like text emitted mid-send.
+            loop = asyncio.get_running_loop()
+            if self._throttle and self._throttle[0] > loop.time():
+                self._timeout = loop.call_at(self._throttle[0], self._schedule_flush)
+            else:
+                self._schedule_flush()
 
     def update(self, text: str, text_format: Optional[TextFormat] = None) -> None:
         """

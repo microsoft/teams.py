@@ -1161,6 +1161,35 @@ class TestHttpStream:
         assert result.activity_params.text == ("First second queued" if queued else "First second")
         assert calls[1] - calls[0] >= 1
 
+    async def test_emit_after_throttled_chunk_resumes_without_close(self, http_stream, mock_api_client):
+        http_stream.emit("First")
+        await http_stream._pending
+        original = mock_api_client.conversations.create_activity
+        error = _http_error(429)
+        error.response.headers["Retry-After"] = "1"
+        resumed = asyncio.Event()
+        calls = []
+
+        async def send(conversation_id, activity):
+            calls.append(asyncio.get_running_loop().time())
+            if len(calls) == 1:
+                raise error
+            result = await original(conversation_id, activity)
+            resumed.set()
+            return result
+
+        mock_api_client.conversations.create_activity = AsyncMock(side_effect=send)
+        with patch("microsoft_teams.apps.http_stream._STREAM_TIMEOUT", 0.1):
+            http_stream.emit(" second")
+            with pytest.raises(HTTPStatusError):
+                await http_stream._pending
+            http_stream.emit(" third")
+            await asyncio.wait_for(resumed.wait(), timeout=3)
+        assert calls[1] - calls[0] >= 1
+        final = await http_stream.close()
+        assert final is not None
+        assert final.activity_params.text == "First second third"
+
     async def test_cancelled_waiter_logs_failed_final(self, http_stream, mock_api_client, caplog):
         http_stream.emit("Answer")
         await http_stream._pending
