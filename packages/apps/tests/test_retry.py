@@ -3,7 +3,12 @@ Copyright (c) Microsoft Corporation. All rights reserved.
 Licensed under the MIT License.
 """
 
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
+from unittest.mock import AsyncMock, patch
+
 import pytest
+from httpx2 import HTTPStatusError, Request, Response
 from microsoft_teams.apps.utils import RetryOptions, retry
 
 # pyright: basic
@@ -39,6 +44,24 @@ class TestRetryOptions:
 
 class TestRetry:
     """Test retry functionality."""
+
+    @pytest.mark.parametrize("value", ["10", "invalid", "", "date"])
+    async def test_retry_after_is_a_minimum_delay(self, value):
+        if value == "date":
+            value = format_datetime(datetime.now(timezone.utc) + timedelta(seconds=60), usegmt=True)
+        error = HTTPStatusError(
+            "busy",
+            request=Request("POST", "https://example.com"),
+            response=Response(429, headers={"Retry-After": value}),
+        )
+        send = AsyncMock(side_effect=[error, "done"])
+        with patch("microsoft_teams.apps.utils.retry.asyncio.sleep", new_callable=AsyncMock) as sleep:
+            assert await retry(send, RetryOptions(jitter_type="none", max_delay=1)) == "done"
+        sleep.assert_awaited_once()
+        if value.endswith("GMT"):
+            assert 55 < sleep.await_args.args[0] <= 60
+        else:
+            sleep.assert_awaited_once_with(10 if value == "10" else 0.5)
 
     @pytest.mark.asyncio
     async def test_success_on_first_attempt(self):

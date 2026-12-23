@@ -36,8 +36,8 @@ from .utils import RetryOptions, retry
 logger = logging.getLogger(__name__)
 
 
-class _CycleEndedError(Exception):
-    """Ends the retry loop at once when a request's stream cycle ends; carries the last real failure."""
+class _StopRetry(Exception):
+    """Stop retrying while preserving the original exception for the caller."""
 
     def __init__(self, failure: Exception) -> None:
         super().__init__("stream cycle ended")
@@ -130,6 +130,7 @@ class HttpStream(StreamerProtocol):
         self._cycle_id += 1
         self._lock = asyncio.Lock()
         self._pending = None
+        self._final_send: Optional[asyncio.Task[Optional[SentActivity]]] = None
         if self._timeout is not None:
             self._timeout.cancel()
         self._timeout = None
@@ -153,8 +154,13 @@ class HttpStream(StreamerProtocol):
         pending = asyncio.create_task(self._flush(retry_start=retry_start, cycle=self._cycle_id))
         self._pending = pending
         self._flush_tasks.add(pending)
-        pending.add_done_callback(self._flush_tasks.discard)
+        pending.add_done_callback(self._flush_done)
         return pending
+
+    def _flush_done(self, task: asyncio.Task[None]) -> None:
+        self._flush_tasks.discard(task)
+        if not task.cancelled() and (error := task.exception()) is not None:
+            logger.error("Stream chunk failed", exc_info=error)
 
     def _reset_stream_for_next_stream(self) -> None:
         """Prepare the stream instance to start a new stream cycle."""
@@ -295,7 +301,9 @@ class HttpStream(StreamerProtocol):
         For other failures, such as network errors or HTTP 404, 429, or 5xx responses, buffered content is kept.
         The next emit() or update() retries the buffered response.
         If a failure remains before a stream ID exists, close() makes one final start attempt using the retry policy.
-        Overlapping close calls share that final start attempt.
+        Overlapping close calls share that final start attempt and any in-flight final send.
+        An HTTP 400 is never retried. A retried final that Teams reports as already completed succeeds.
+        If a failed start prevents delivery of a card-only final, the raised error includes a delivery note.
         If that attempt fails, close() raises the latest error.
         At the 30-second deadline, close() raises a recorded start failure or otherwise returns None.
         The deadline does not cancel the in-flight request.
@@ -341,6 +349,11 @@ class HttpStream(StreamerProtocol):
                 return None
         if self._first_request_failure is not None:
             error = self._first_request_failure
+            if not self._text and (
+                (self._final_activity and self._final_activity.attachments)
+                or any(isinstance(item, MessageActivityInput) and item.attachments for item in self._queue)
+            ):
+                error.add_note("The final card was not delivered because the stream could not start.")
             self._reset_current_stream()
             self._retired = True
             raise error
@@ -353,6 +366,21 @@ class HttpStream(StreamerProtocol):
             logger.warning("no text, attachments, or suggested actions to send, cannot close stream")
             return None
 
+        # Only the final send is shared. Each caller still observes its own startup deadline.
+        if self._final_send is None:
+            self._final_send = asyncio.create_task(self._finish(cycle))
+            self._final_send.add_done_callback(self._final_done)
+        return await asyncio.shield(self._final_send)
+
+    def _final_done(self, task: asyncio.Task[Optional[SentActivity]]) -> None:
+        if self._final_send is task:
+            self._final_send = None
+        if not task.cancelled():
+            task.exception()  # The only waiter may have been cancelled.
+
+    async def _finish(self, cycle: int) -> Optional[SentActivity]:
+        if cycle != self._cycle_id:
+            return None
         # Build final message from the last emitted MessageActivityInput (last wins)
         if self._timed_out:
             res = await self._send_final(cycle=cycle)
@@ -404,22 +432,38 @@ class HttpStream(StreamerProtocol):
             nonlocal failure
             # Once the request's cycle is retired or finished, stop retrying and raise the last failure.
             if failure is not None and cycle != self._cycle_id:
-                raise _CycleEndedError(failure)
+                raise _StopRetry(failure)
             try:
                 return await self._send(activity, cycle=cycle)
             except Exception as error:
+                if (
+                    failure is not None
+                    and cycle == self._cycle_id
+                    and isinstance(activity, MessageActivityInput)
+                    and activity.id
+                    and activity.channel_data is not None
+                    and activity.channel_data.stream_type == "final"
+                    and isinstance(error, TerminalStreamError)
+                    and isinstance(error.__cause__, HTTPStatusError)
+                    and error.__cause__.response.status_code == 403
+                    and "already completed streamed message" in str(error).lower()
+                ):
+                    # Teams may have applied the final before the previous attempt failed.
+                    return SentActivity(id=activity.id, activity_params=activity)
                 failure = error
-                if cycle != self._cycle_id:
-                    raise _CycleEndedError(error) from error
+                if cycle != self._cycle_id or (
+                    isinstance(error, HTTPStatusError) and error.response.status_code == 400
+                ):
+                    raise _StopRetry(error) from error
                 raise
 
         try:
             return await retry(
                 attempt,
                 options=options or RetryOptions(),
-                non_retryable=(TerminalStreamError, PlanConflictStreamError, _CycleEndedError),
+                non_retryable=(TerminalStreamError, PlanConflictStreamError, _StopRetry),
             )
-        except _CycleEndedError as ended:
+        except _StopRetry as ended:
             raise ended.failure from ended.failure.__cause__
 
     async def _send_final(self, *, cycle: int) -> SentActivity:
@@ -530,10 +574,6 @@ class HttpStream(StreamerProtocol):
                 if cycle != self._cycle_id:
                     return
 
-            # If more queued, schedule another flush
-            if self._queue and not self._timeout:
-                self._timeout = asyncio.get_running_loop().call_later(0.5, self._schedule_flush)
-
         except Exception as error:
             if cycle != self._cycle_id:
                 logger.exception("Stream flush failed after its cycle retired")
@@ -548,6 +588,9 @@ class HttpStream(StreamerProtocol):
             # Reset flushing flag so future emits can trigger another flush
             if cycle == self._cycle_id:
                 self._pending = None
+                # Text emitted during a failed chunk must still be flushed before close().
+                if self._queue and not self._timeout and not self._first_request_failure:
+                    self._timeout = asyncio.get_running_loop().call_later(0.5, self._schedule_flush)
             lock.release()
             self._state_changed.set()
 

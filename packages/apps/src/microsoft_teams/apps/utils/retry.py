@@ -6,7 +6,11 @@ Licensed under the MIT License.
 import asyncio
 import logging
 import random
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Awaitable, Callable, Literal, Optional, TypeVar
+
+from httpx2 import HTTPStatusError
 
 T = TypeVar("T")
 
@@ -54,6 +58,21 @@ def _apply_jitter(delay: float, jitter_type: JitterType, previous_delay: Optiona
         return delay
 
 
+def _retry_after(error: Exception) -> float:
+    if not isinstance(error, HTTPStatusError):
+        return 0
+    value = error.response.headers.get("Retry-After", "").strip()
+    if not value:
+        return 0
+    try:
+        if value.isascii() and value.isdecimal():
+            return float(int(value))
+        when = parsedate_to_datetime(value)
+        return (when - datetime.now(timezone.utc)).total_seconds()
+    except (ValueError, TypeError, OverflowError):
+        return 0
+
+
 async def retry(
     factory: Callable[[], Awaitable[T]],
     options: Optional[RetryOptions] = None,
@@ -86,7 +105,7 @@ async def retry(
             capped_delay = min(exponential_delay, max_delay)
 
             # Apply jitter
-            jittered_delay = _apply_jitter(capped_delay, jitter_type, previous_delay)
+            jittered_delay = max(_apply_jitter(capped_delay, jitter_type, previous_delay), _retry_after(err))
 
             logger.debug(f"Delaying {jittered_delay:.2f}s before retry (attempt {attempt_number})...")
             await asyncio.sleep(jittered_delay)
