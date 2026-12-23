@@ -546,11 +546,13 @@ class HttpStream(StreamerProtocol):
         await lock.acquire()
 
         try:
-            if self._has_terminal_start_failure() or (not self._queue and not retry_start):
-                return
+            # A timer can fire after clear_text() emptied the queue. Release it for later emits.
             if self._timeout is not None:
                 self._timeout.cancel()
                 self._timeout = None
+
+            if self._has_terminal_start_failure() or (not self._queue and not retry_start):
+                return
 
             informative_updates: list[TypingActivityInput] = []
             start_length = len(self._queue)

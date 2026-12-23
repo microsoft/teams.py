@@ -1166,6 +1166,25 @@ class TestHttpStream:
         assert result.activity_params.text == ("First second queued" if queued else "First second")
         assert calls[1] - calls[0] >= 1
 
+    async def test_cleared_retry_timer_allows_later_card(self, http_stream, mock_api_client):
+        http_stream.emit("Initial")
+        await http_stream._pending
+        loop = asyncio.get_running_loop()
+        http_stream._throttle = (loop.time() + 1, _http_error(429))
+        http_stream.emit("Discard me")
+        http_stream.clear_text()
+
+        # Run the deferred flush after its queue has been cleared.
+        http_stream._timeout.cancel()
+        http_stream._throttle = None
+        await http_stream._schedule_flush()
+
+        http_stream.emit(MessageActivityInput().add_card(AdaptiveCard(body=[TextBlock(text="Final")])))
+        assert http_stream._pending is not None
+        await http_stream._pending
+        await asyncio.wait_for(http_stream.close(), timeout=2)
+        assert mock_api_client.sent_activities[-1].attachments
+
     async def test_emit_after_throttled_chunk_resumes_without_close(self, http_stream, mock_api_client):
         http_stream.emit("First")
         await http_stream._pending
