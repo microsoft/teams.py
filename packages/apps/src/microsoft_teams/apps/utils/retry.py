@@ -58,7 +58,7 @@ def _apply_jitter(delay: float, jitter_type: JitterType, previous_delay: Optiona
         return delay
 
 
-def _retry_after(error: Exception) -> float:
+def retry_after_seconds(error: Exception) -> float:
     if not isinstance(error, HTTPStatusError):
         return 0
     value = error.response.headers.get("Retry-After", "").strip()
@@ -110,7 +110,7 @@ async def retry(
             capped_delay = min(exponential_delay, max_delay)
 
             # Apply jitter
-            jittered_delay = max(_apply_jitter(capped_delay, jitter_type, previous_delay), _retry_after(err))
+            jittered_delay = max(_apply_jitter(capped_delay, jitter_type, previous_delay), retry_after_seconds(err))
 
             # Never shorten a server-specified minimum to fit the remaining budget.
             if deadline is not None and asyncio.get_running_loop().time() + jittered_delay >= deadline:

@@ -32,6 +32,7 @@ from .plugins.streamer import (
     TerminalStreamError,
 )
 from .utils import RetryOptions, retry
+from .utils.retry import retry_after_seconds
 
 logger = logging.getLogger(__name__)
 _STREAM_TIMEOUT = 30.0
@@ -129,6 +130,7 @@ class HttpStream(StreamerProtocol):
 
     def _start_next_cycle(self) -> None:
         self._cycle_id += 1
+        self._throttle: Optional[tuple[float, HTTPStatusError]] = None
         self._lock = asyncio.Lock()
         self._pending = None
         self._final_send: Optional[asyncio.Task[Optional[SentActivity]]] = None
@@ -266,8 +268,12 @@ class HttpStream(StreamerProtocol):
         """Wait until _id is set, the queue is empty, and no flush is in progress, with a total timeout."""
 
         async def _poll():
-            while self._queue or not self._id or self._lock.locked():
+            while True:
                 if self._retired or cycle != self._cycle_id:
+                    return
+                if self._id and self._throttle and self._throttle[0] >= deadline:
+                    raise self._throttle[1]
+                if not self._queue and self._id and not self._lock.locked():
                     return
                 if not self._lock.locked() and self._pending is None:
                     if self._first_request_failure is not None:
@@ -315,6 +321,7 @@ class HttpStream(StreamerProtocol):
         If a failed start prevents delivery of a card-only final, the raised error includes a delivery note.
         If that attempt fails, close() raises the latest error.
         At the 30-second deadline, close() raises a recorded start failure or otherwise returns None.
+        If Retry-After prevents closing a started stream by the deadline, close() raises the throttle error.
         Each send has its own 30-second retry budget. Neither deadline cancels an in-flight request.
         If no failure is recorded by then, close() stops.
         A failure recorded later is retried by the next emit() or update() with the buffered response.
@@ -430,6 +437,19 @@ class HttpStream(StreamerProtocol):
         cycle: int,
     ) -> SentActivity:
         """Send through retry, excluding terminal stream errors and Plan conflicts."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _STREAM_TIMEOUT
+        if self._throttle is not None:
+            resume_at, error = self._throttle
+            if resume_at >= deadline:
+                raise error
+            remaining = resume_at - loop.time()
+            if remaining > 0:
+                await asyncio.sleep(remaining)
+                if cycle != self._cycle_id or loop.time() >= deadline:
+                    raise error
+            self._throttle = None
+
         failure: Optional[Exception] = None
 
         async def attempt() -> SentActivity:
@@ -465,9 +485,17 @@ class HttpStream(StreamerProtocol):
             return await retry(
                 attempt,
                 options=options or RetryOptions(),
-                deadline=asyncio.get_running_loop().time() + _STREAM_TIMEOUT,
+                deadline=deadline,
                 non_retryable=(TerminalStreamError, PlanConflictStreamError, _StopRetry),
             )
+        except HTTPStatusError as error:
+            # A new flush or final send must respect the same server minimum
+            # even when the retry helper has exhausted this send's budget.
+            if cycle == self._cycle_id and error.response.status_code == 429:
+                delay = retry_after_seconds(error)
+                if delay > 0:
+                    self._throttle = (loop.time() + delay, error)
+            raise
         except _StopRetry as ended:
             raise ended.failure from ended.failure.__cause__
 
@@ -595,7 +623,9 @@ class HttpStream(StreamerProtocol):
                 self._pending = None
                 # Text emitted during a failed chunk must still be flushed before close().
                 if self._queue and not self._timeout and not self._first_request_failure:
-                    self._timeout = asyncio.get_running_loop().call_later(0.5, self._schedule_flush)
+                    loop = asyncio.get_running_loop()
+                    resume_at = self._throttle[0] if self._throttle else 0
+                    self._timeout = loop.call_later(max(0.5, resume_at - loop.time()), self._schedule_flush)
             lock.release()
             self._state_changed.set()
 

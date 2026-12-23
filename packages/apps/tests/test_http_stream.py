@@ -1104,6 +1104,63 @@ class TestHttpStream:
             delay.assert_not_awaited()
             create.assert_awaited_once()
 
+    @pytest.mark.parametrize("queued", [False, True])
+    async def test_throttled_chunk_blocks_followup_until_retry_after(self, http_stream, mock_api_client, queued):
+        http_stream.emit("First")
+        await http_stream._pending
+        original = mock_api_client.conversations.create_activity
+        error = _http_error(429)
+        error.response.headers["Retry-After"] = "60"
+
+        async def send(conversation_id, activity):
+            if create.await_count == 1:
+                if queued:
+                    http_stream.emit(" queued")
+                raise error
+            return await original(conversation_id, activity)
+
+        create = AsyncMock(side_effect=send)
+        mock_api_client.conversations.create_activity = create
+        http_stream.emit(" second")
+        with pytest.raises(HTTPStatusError):
+            await http_stream._pending
+        try:
+            with pytest.raises(HTTPStatusError) as caught:
+                await asyncio.wait_for(http_stream.close(), timeout=2)
+            assert caught.value is error
+            create.assert_awaited_once()
+            if queued:
+                assert http_stream._timeout.when() > asyncio.get_running_loop().time() + 55
+        finally:
+            if http_stream._timeout:
+                http_stream._timeout.cancel()
+
+    @pytest.mark.parametrize("queued", [False, True])
+    async def test_throttle_wait_can_fit_later_close(self, http_stream, mock_api_client, queued):
+        http_stream.emit("First")
+        await http_stream._pending
+        original = mock_api_client.conversations.create_activity
+        error = _http_error(429)
+        error.response.headers["Retry-After"] = "1"
+        calls = []
+
+        async def send(conversation_id, activity):
+            calls.append(asyncio.get_running_loop().time())
+            if len(calls) == 1:
+                if queued:
+                    http_stream.emit(" queued")
+                raise error
+            return await original(conversation_id, activity)
+
+        mock_api_client.conversations.create_activity = AsyncMock(side_effect=send)
+        with patch("microsoft_teams.apps.http_stream._STREAM_TIMEOUT", 0.1):
+            http_stream.emit(" second")
+            with pytest.raises(HTTPStatusError):
+                await http_stream._pending
+        result = await asyncio.wait_for(http_stream.close(), timeout=3)
+        assert result.activity_params.text == ("First second queued" if queued else "First second")
+        assert calls[1] - calls[0] >= 1
+
     async def test_cancelled_waiter_logs_failed_final(self, http_stream, mock_api_client, caplog):
         http_stream.emit("Answer")
         await http_stream._pending
