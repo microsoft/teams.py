@@ -35,6 +35,7 @@ from microsoft_teams.api.activities import (
     HandoffActionInvokeActivity,
     HtmlWidgetCallToolInvokeActivity,
     InstalledActivity,
+    InstalledUpgradeActivity,
     InstallUpdateActivity,
     InvokeActivity,
     MeetingEndEventActivity,
@@ -342,6 +343,56 @@ class GeneratedActivityHandlerMixin(ABC):
         return decorator
 
     @overload
+    def on_members_added(
+        self, handler: BasicHandler[ConversationUpdateActivity]
+    ) -> BasicHandler[ConversationUpdateActivity]: ...
+
+    @overload
+    def on_members_added(
+        self,
+    ) -> Callable[[BasicHandler[ConversationUpdateActivity]], BasicHandler[ConversationUpdateActivity]]: ...
+
+    def on_members_added(
+        self, handler: Optional[BasicHandler[ConversationUpdateActivity]] = None
+    ) -> BasicHandlerUnion[ConversationUpdateActivity]:
+        """Register a members_added activity handler."""
+
+        def decorator(func: BasicHandler[ConversationUpdateActivity]) -> BasicHandler[ConversationUpdateActivity]:
+            validate_handler_type(func, ConversationUpdateActivity, "on_members_added", "ConversationUpdateActivity")
+            config = ACTIVITY_ROUTES["members_added"]
+            self.router.add_handler(config.selector, func)
+            return func
+
+        if handler is not None:
+            return decorator(handler)
+        return decorator
+
+    @overload
+    def on_members_removed(
+        self, handler: BasicHandler[ConversationUpdateActivity]
+    ) -> BasicHandler[ConversationUpdateActivity]: ...
+
+    @overload
+    def on_members_removed(
+        self,
+    ) -> Callable[[BasicHandler[ConversationUpdateActivity]], BasicHandler[ConversationUpdateActivity]]: ...
+
+    def on_members_removed(
+        self, handler: Optional[BasicHandler[ConversationUpdateActivity]] = None
+    ) -> BasicHandlerUnion[ConversationUpdateActivity]:
+        """Register a members_removed activity handler."""
+
+        def decorator(func: BasicHandler[ConversationUpdateActivity]) -> BasicHandler[ConversationUpdateActivity]:
+            validate_handler_type(func, ConversationUpdateActivity, "on_members_removed", "ConversationUpdateActivity")
+            config = ACTIVITY_ROUTES["members_removed"]
+            self.router.add_handler(config.selector, func)
+            return func
+
+        if handler is not None:
+            return decorator(handler)
+        return decorator
+
+    @overload
     def on_channel_created(
         self, handler: BasicHandler[ConversationUpdateActivity]
     ) -> BasicHandler[ConversationUpdateActivity]: ...
@@ -442,6 +493,110 @@ class GeneratedActivityHandlerMixin(ABC):
         return decorator
 
     @overload
+    def on_channel_shared(
+        self, handler: BasicHandler[ConversationUpdateActivity]
+    ) -> BasicHandler[ConversationUpdateActivity]: ...
+
+    @overload
+    def on_channel_shared(
+        self,
+    ) -> Callable[[BasicHandler[ConversationUpdateActivity]], BasicHandler[ConversationUpdateActivity]]: ...
+
+    def on_channel_shared(
+        self, handler: Optional[BasicHandler[ConversationUpdateActivity]] = None
+    ) -> BasicHandlerUnion[ConversationUpdateActivity]:
+        """Register a channel_shared activity handler."""
+
+        def decorator(func: BasicHandler[ConversationUpdateActivity]) -> BasicHandler[ConversationUpdateActivity]:
+            validate_handler_type(func, ConversationUpdateActivity, "on_channel_shared", "ConversationUpdateActivity")
+            config = ACTIVITY_ROUTES["channel_shared"]
+            self.router.add_handler(config.selector, func)
+            return func
+
+        if handler is not None:
+            return decorator(handler)
+        return decorator
+
+    @overload
+    def on_channel_unshared(
+        self, handler: BasicHandler[ConversationUpdateActivity]
+    ) -> BasicHandler[ConversationUpdateActivity]: ...
+
+    @overload
+    def on_channel_unshared(
+        self,
+    ) -> Callable[[BasicHandler[ConversationUpdateActivity]], BasicHandler[ConversationUpdateActivity]]: ...
+
+    def on_channel_unshared(
+        self, handler: Optional[BasicHandler[ConversationUpdateActivity]] = None
+    ) -> BasicHandlerUnion[ConversationUpdateActivity]:
+        """Register a channel_unshared activity handler."""
+
+        def decorator(func: BasicHandler[ConversationUpdateActivity]) -> BasicHandler[ConversationUpdateActivity]:
+            validate_handler_type(func, ConversationUpdateActivity, "on_channel_unshared", "ConversationUpdateActivity")
+            config = ACTIVITY_ROUTES["channel_unshared"]
+            self.router.add_handler(config.selector, func)
+            return func
+
+        if handler is not None:
+            return decorator(handler)
+        return decorator
+
+    @overload
+    def on_channel_member_added(
+        self, handler: BasicHandler[ConversationUpdateActivity]
+    ) -> BasicHandler[ConversationUpdateActivity]: ...
+
+    @overload
+    def on_channel_member_added(
+        self,
+    ) -> Callable[[BasicHandler[ConversationUpdateActivity]], BasicHandler[ConversationUpdateActivity]]: ...
+
+    def on_channel_member_added(
+        self, handler: Optional[BasicHandler[ConversationUpdateActivity]] = None
+    ) -> BasicHandlerUnion[ConversationUpdateActivity]:
+        """Register a channel_member_added activity handler."""
+
+        def decorator(func: BasicHandler[ConversationUpdateActivity]) -> BasicHandler[ConversationUpdateActivity]:
+            validate_handler_type(
+                func, ConversationUpdateActivity, "on_channel_member_added", "ConversationUpdateActivity"
+            )
+            config = ACTIVITY_ROUTES["channel_member_added"]
+            self.router.add_handler(config.selector, func)
+            return func
+
+        if handler is not None:
+            return decorator(handler)
+        return decorator
+
+    @overload
+    def on_channel_member_removed(
+        self, handler: BasicHandler[ConversationUpdateActivity]
+    ) -> BasicHandler[ConversationUpdateActivity]: ...
+
+    @overload
+    def on_channel_member_removed(
+        self,
+    ) -> Callable[[BasicHandler[ConversationUpdateActivity]], BasicHandler[ConversationUpdateActivity]]: ...
+
+    def on_channel_member_removed(
+        self, handler: Optional[BasicHandler[ConversationUpdateActivity]] = None
+    ) -> BasicHandlerUnion[ConversationUpdateActivity]:
+        """Register a channel_member_removed activity handler."""
+
+        def decorator(func: BasicHandler[ConversationUpdateActivity]) -> BasicHandler[ConversationUpdateActivity]:
+            validate_handler_type(
+                func, ConversationUpdateActivity, "on_channel_member_removed", "ConversationUpdateActivity"
+            )
+            config = ACTIVITY_ROUTES["channel_member_removed"]
+            self.router.add_handler(config.selector, func)
+            return func
+
+        if handler is not None:
+            return decorator(handler)
+        return decorator
+
+    @overload
     def on_team_archived(
         self, handler: BasicHandler[ConversationUpdateActivity]
     ) -> BasicHandler[ConversationUpdateActivity]: ...
@@ -511,6 +666,60 @@ class GeneratedActivityHandlerMixin(ABC):
                 func, ConversationUpdateActivity, "on_team_hard_deleted", "ConversationUpdateActivity"
             )
             config = ACTIVITY_ROUTES["team_hard_deleted"]
+            self.router.add_handler(config.selector, func)
+            return func
+
+        if handler is not None:
+            return decorator(handler)
+        return decorator
+
+    @overload
+    def on_team_member_added(
+        self, handler: BasicHandler[ConversationUpdateActivity]
+    ) -> BasicHandler[ConversationUpdateActivity]: ...
+
+    @overload
+    def on_team_member_added(
+        self,
+    ) -> Callable[[BasicHandler[ConversationUpdateActivity]], BasicHandler[ConversationUpdateActivity]]: ...
+
+    def on_team_member_added(
+        self, handler: Optional[BasicHandler[ConversationUpdateActivity]] = None
+    ) -> BasicHandlerUnion[ConversationUpdateActivity]:
+        """Register a team_member_added activity handler."""
+
+        def decorator(func: BasicHandler[ConversationUpdateActivity]) -> BasicHandler[ConversationUpdateActivity]:
+            validate_handler_type(
+                func, ConversationUpdateActivity, "on_team_member_added", "ConversationUpdateActivity"
+            )
+            config = ACTIVITY_ROUTES["team_member_added"]
+            self.router.add_handler(config.selector, func)
+            return func
+
+        if handler is not None:
+            return decorator(handler)
+        return decorator
+
+    @overload
+    def on_team_member_removed(
+        self, handler: BasicHandler[ConversationUpdateActivity]
+    ) -> BasicHandler[ConversationUpdateActivity]: ...
+
+    @overload
+    def on_team_member_removed(
+        self,
+    ) -> Callable[[BasicHandler[ConversationUpdateActivity]], BasicHandler[ConversationUpdateActivity]]: ...
+
+    def on_team_member_removed(
+        self, handler: Optional[BasicHandler[ConversationUpdateActivity]] = None
+    ) -> BasicHandlerUnion[ConversationUpdateActivity]:
+        """Register a team_member_removed activity handler."""
+
+        def decorator(func: BasicHandler[ConversationUpdateActivity]) -> BasicHandler[ConversationUpdateActivity]:
+            validate_handler_type(
+                func, ConversationUpdateActivity, "on_team_member_removed", "ConversationUpdateActivity"
+            )
+            config = ACTIVITY_ROUTES["team_member_removed"]
             self.router.add_handler(config.selector, func)
             return func
 
@@ -1951,6 +2160,31 @@ class GeneratedActivityHandlerMixin(ABC):
         def decorator(func: BasicHandler[InstalledActivity]) -> BasicHandler[InstalledActivity]:
             validate_handler_type(func, InstalledActivity, "on_install_add", "InstalledActivity")
             config = ACTIVITY_ROUTES["install.add"]
+            self.router.add_handler(config.selector, func)
+            return func
+
+        if handler is not None:
+            return decorator(handler)
+        return decorator
+
+    @overload
+    def on_install_upgrade(
+        self, handler: BasicHandler[InstalledUpgradeActivity]
+    ) -> BasicHandler[InstalledUpgradeActivity]: ...
+
+    @overload
+    def on_install_upgrade(
+        self,
+    ) -> Callable[[BasicHandler[InstalledUpgradeActivity]], BasicHandler[InstalledUpgradeActivity]]: ...
+
+    def on_install_upgrade(
+        self, handler: Optional[BasicHandler[InstalledUpgradeActivity]] = None
+    ) -> BasicHandlerUnion[InstalledUpgradeActivity]:
+        """Register a install.upgrade activity handler."""
+
+        def decorator(func: BasicHandler[InstalledUpgradeActivity]) -> BasicHandler[InstalledUpgradeActivity]:
+            validate_handler_type(func, InstalledUpgradeActivity, "on_install_upgrade", "InstalledUpgradeActivity")
+            config = ACTIVITY_ROUTES["install.upgrade"]
             self.router.add_handler(config.selector, func)
             return func
 
