@@ -10,7 +10,7 @@ from typing import Any, Awaitable, Callable, Optional, cast
 from microsoft_agents.activity import Activity, ActivityTypes, InvokeResponse
 from microsoft_agents.hosting.core.middleware_set import Middleware
 from microsoft_agents.hosting.core.turn_context import TurnContext
-from microsoft_teams.api import ActivityTypeAdapter
+from microsoft_teams.api import validate_inbound_activity
 from microsoft_teams.apps import App
 from microsoft_teams.apps.events.types import ActivityEvent, CoreActivity
 
@@ -86,8 +86,8 @@ class TeamsMiddleware(Middleware):
 
     @staticmethod
     def _translate_inbound(activity: Activity):
-        payload: str = activity.model_dump_json(by_alias=True, exclude_none=True)
-        return ActivityTypeAdapter.validate_json(payload)
+        payload: dict[str, Any] = activity.model_dump(mode="json", by_alias=True, exclude_none=True)
+        return validate_inbound_activity(payload)
 
     @staticmethod
     async def _propagate_invoke_response(context: TurnContext, invoke_response: object) -> None:
