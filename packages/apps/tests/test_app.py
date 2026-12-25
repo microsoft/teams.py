@@ -536,12 +536,36 @@ class TestApp:
 
     @pytest.mark.asyncio
     async def test_get_graph_token_uses_credentials_tenant(self):
-        app = App(client_id="test-client-id", client_secret="test-secret", tenant_id="credentials-tenant")
+        app = App(client_id="test-client-id", client_secret="test-secret", tenant_id="credentials-tenant", cloud=PUBLIC)
 
-        with patch.object(app.token_provider, "get_app_token", autospec=True, return_value=None) as get_app_token:
+        with patch.object(
+            app.token_provider._token_manager, "_get_token", autospec=True, return_value=None
+        ) as get_token:
             await app._get_graph_token()
 
-        get_app_token.assert_awaited_once_with(PUBLIC.graph_scope, "credentials-tenant")
+        assert get_token.await_args.args == (PUBLIC.graph_scope,)
+        assert get_token.await_args.kwargs["tenant_id"] == "credentials-tenant"
+
+    @pytest.mark.asyncio
+    async def test_get_graph_token_forwards_caller_tenant(self):
+        app = App(client_id="test-client-id", client_secret="test-secret", tenant_id="credentials-tenant", cloud=PUBLIC)
+
+        with patch.object(app.token_provider, "get_app_token", autospec=True, return_value=None) as get_app_token:
+            await app._get_graph_token("caller-tenant")
+
+        get_app_token.assert_awaited_once_with(PUBLIC.graph_scope, "caller-tenant")
+
+    @pytest.mark.asyncio
+    async def test_get_graph_token_resolves_tenant_through_token_manager(self):
+        with patch.dict("os.environ", {"TENANT_ID": ""}, clear=False):
+            app = App(client_id="test-client-id", client_secret="test-secret", cloud=PUBLIC)
+        manager = app.token_provider._token_manager
+
+        with patch.object(manager, "_get_token", autospec=True, return_value=None) as get_token:
+            await app._get_graph_token()
+
+        assert get_token.await_args.kwargs["tenant_id"] == "common"
+        assert manager._default_tenant_for_scope(PUBLIC.graph_scope) == "common"
 
     # The guard on `_get_agentic_graph_token`: without both the agentic app ID and the agentic user ID there is nobody
     # to acquire as, so it must refuse without reaching the token provider.

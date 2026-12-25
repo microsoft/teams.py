@@ -251,7 +251,7 @@ class TokenManager:
 
     async def get_bot_token(self) -> Optional[TokenProtocol]:
         """Refresh the bot authentication token."""
-        return await self.get_app_token(self._cloud.bot_scope, default_tenant_id=self._cloud.login_tenant)
+        return await self.get_app_token(self._cloud.bot_scope)
 
     async def get_app_token(
         self,
@@ -261,8 +261,14 @@ class TokenManager:
         default_tenant_id: str | None = None,
         caller_name: str | None = None,
     ) -> Optional[TokenProtocol]:
-        """Get an app token for the requested scope."""
-        resolved_tenant_id = self._resolve_tenant_id(tenant_id, default_tenant_id or self._cloud.login_tenant)
+        """Get an app token for the requested scope.
+
+        The tenant is ``tenant_id``, then the credentials' tenant, then ``default_tenant_id``.
+        Without ``default_tenant_id`` the fallback depends on the scope (see ``_default_tenant_for_scope``).
+        """
+        resolved_tenant_id = self._resolve_tenant_id(
+            tenant_id, default_tenant_id or self._default_tenant_for_scope(scope)
+        )
         if resolved_tenant_id is None:
             raise ValueError("tenant_id is required to get an app token")
         token = await self._get_token(
@@ -284,11 +290,7 @@ class TokenManager:
         Returns:
             The graph token or None if not available
         """
-        return await self.get_app_token(
-            self._cloud.graph_scope,
-            tenant_id=tenant_id,
-            default_tenant_id=DEFAULT_TENANT_FOR_GRAPH_TOKEN,
-        )
+        return await self.get_app_token(self._cloud.graph_scope, tenant_id=tenant_id)
 
     async def get_sharepoint_token(self, scope: str, tenant_id: Optional[str] = None) -> Optional[TokenProtocol]:
         """
@@ -689,6 +691,16 @@ class TokenManager:
         )
         self._managed_identity_clients[mi_client_id] = client
         return client
+
+    def _default_tenant_for_scope(self, scope: str) -> str:
+        """Fallback tenant when neither the caller nor the credentials name one.
+
+        Graph uses ``common``. Every other scope, the Bot Framework scope included, keeps
+        the cloud's login tenant, which is what ``get_app_token`` used before.
+        """
+        if scope == self._cloud.graph_scope:
+            return DEFAULT_TENANT_FOR_GRAPH_TOKEN
+        return self._cloud.login_tenant
 
     def _resolve_tenant_id(self, tenant_id: str | None, default_tenant_id: str | None) -> str | None:
         return tenant_id or (self._credentials.tenant_id if self._credentials else None) or default_tenant_id
