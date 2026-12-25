@@ -86,13 +86,15 @@ async def test_file_stream_cleanup_preserves_client_ownership(
         target = FileFetchTarget(
             scope="personal",
             content_url="https://example.test/shared" if graph else None,
-            download_url=None if graph else "https://example.test/download",
+            download_url=None if graph else "https://example.test/download?tempauth=abc",
         )
         started = asyncio.Event()
 
         async def consume() -> None:
             async with open_file_stream(
-                target, client=raw if borrowed else None, credential=GraphCredential("app", token)
+                target,
+                client=raw if borrowed else None,
+                credential=GraphCredential("agentic_user" if graph else "app", token),
             ) as opened:
                 assert await opened.chunks.__anext__() == b"first"
                 started.set()

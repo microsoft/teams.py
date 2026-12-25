@@ -69,8 +69,8 @@ class TestSharedItemContentUrl:
 
 class TestGraphHostRootSafety:
     def test_refuses_an_http_root_because_the_request_carries_a_bearer(self):
-        # The download URL is already required to be https and carries no bearer. This one does, so it gets at least
-        # the same check: a mistyped scheme would otherwise put a Graph token on the wire in cleartext.
+        # The download URL is already required to be https. This one carries a Graph token, so it gets at least the
+        # same check: a mistyped scheme would otherwise put a Graph token on the wire in cleartext.
         with pytest.raises(ValueError, match="must use https"):
             build_drive_item_content_url("https://a.example/b", "http://graph.microsoft.com")
 

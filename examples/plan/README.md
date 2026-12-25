@@ -13,12 +13,11 @@ Each step includes a description that changes as it progresses through the demo.
 - Send `error` to start a Plan, mark its lookup step as `error`, and then end the Plan with an error.
 - Send `proactive` to manage a Plan proactively.
 
-`PlanOptions` requires `conversation_id`, `reply_to_id`, and `api_client`, but
-`plan.model_dump(mode="json", by_alias=False)` serializes the two IDs and, in a chat thread, the `reply_chain` binding that places the completion. Store that data and supply the configured API client when rebuilding `PlanOptions`.
+`PlanOptions` requires `conversation_id`, `reply_to_id`, and `api_client`. `plan.model_dump(mode="json", by_alias=False)` returns everything except the API client: the two IDs and, when the completion goes into a thread, its `reply_chain`. Store that data and supply the configured API client when rebuilding `PlanOptions`.
 
 The delays stand in for longer-running work.
 
-For streaming, emit the completion message last on a stream targeting the same conversation, then close it:
+When using a plan with streaming, start the plan first and skip informative updates. For streaming, emit the completion message last on a stream targeting the same conversation, then close it:
 
 ```python
 ctx.stream.emit(plan.completion())

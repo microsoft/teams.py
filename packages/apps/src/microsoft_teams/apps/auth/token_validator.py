@@ -9,6 +9,7 @@ import logging
 import re
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
+from urllib.parse import quote
 
 import jwt
 from microsoft_teams.api.auth.cloud_environment import PUBLIC, CloudEnvironment
@@ -16,6 +17,7 @@ from microsoft_teams.api.auth.cloud_environment import PUBLIC, CloudEnvironment
 JWT_LEEWAY_SECONDS = 300  # Allowable clock skew when validating JWTs
 _MAX_ENTRA_VALIDATOR_CACHE_SIZE = 100
 ENTRA_V1_ISSUER_PREFIX = "https://sts.windows.net/"
+_TENANT_ID_PATTERN = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
 AGENT_365_PLATFORM_APP_ID = "5a807f24-c9de-44ee-a3a7-329e88a00ffc"
 """App ID of the Agent 365 platform."""
 
@@ -130,7 +132,7 @@ class TokenValidator:
         options = JwtValidationOptions(
             valid_issuers=valid_issuers,
             valid_audiences=valid_audiences,
-            jwks_uri=f"{env.login_endpoint}/{tenant_id}/discovery/v2.0/keys",
+            jwks_uri=f"{env.login_endpoint}/{quote(tenant_id, safe='')}/discovery/v2.0/keys",
             scope=scope,
         )
         return cls(options)
@@ -263,6 +265,15 @@ class InboundActivityTokenValidator:
         tenant_id = unverified_payload.get("tid")
         if not tenant_id or not isinstance(tenant_id, str):
             raise jwt.InvalidTokenError("Entra inbound token is missing tid")
+        # tid is unverified here and selects the signing keys, so it must not be able to alter the JWKS URL.
+        if not _TENANT_ID_PATTERN.fullmatch(tenant_id):
+            raise jwt.InvalidTokenError("Entra inbound token tid is not a valid tenant ID")
+        allowed_issuers = (
+            f"{self._cloud.login_endpoint}/{tenant_id}/v2.0",
+            f"{ENTRA_V1_ISSUER_PREFIX}{tenant_id}/",
+        )
+        if unverified_payload.get("iss") not in allowed_issuers:
+            raise jwt.InvalidTokenError("Entra inbound token issuer does not match its tenant")
 
         validator = self._get_entra_validator(tenant_id)
         # TODO: Agent ID inbound Entra tokens currently do not include serviceurl. Revisit service URL

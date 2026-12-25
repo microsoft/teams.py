@@ -156,9 +156,9 @@ async def test_final_plan_conflict_retires_cycle_and_allows_reuse(streamed, monk
     send = stream._send
     raised = []
 
-    async def record_send(activity):
+    async def record_send(activity, *, cycle):
         try:
-            return await send(activity)
+            return await send(activity, cycle=cycle)
         except PlanConflictStreamError as error:
             raised.append(error)
             raise

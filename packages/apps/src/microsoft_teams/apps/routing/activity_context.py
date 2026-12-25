@@ -63,6 +63,7 @@ from microsoft_teams.common.http.client_token import Token
 from typing_extensions import deprecated
 
 from ..activity_send import send_or_update_activity
+from ..context_streamer import ContextStreamer
 from ..diagnostics._constants import (
     APP_OAUTH_ALL_CONNECTIONS,
     APP_OAUTH_OPERATIONS,
@@ -71,7 +72,7 @@ from ..diagnostics._constants import (
 from ..diagnostics._helpers import trace_oauth_operation
 from ..events import ActivitySentEvent
 from ..files import FilesAccessor
-from ..files.download import BotApiCredential, GraphCredential
+from ..files.download import BotApiCredential, GraphCredential, SharePointCredential
 from ..http_stream import HttpStream, StreamOptions, StreamReplyChain
 from ..oauth_connection import connection_lookup_key, normalize_connection_name
 from ..oauth_state import (
@@ -80,6 +81,7 @@ from ..oauth_state import (
     replace_pending_oauth_sign_ins,
 )
 from ..plan import Plan, PlanReplyChain
+from ..plugins.context_streamer import ContextStreamerProtocol, StreamPlacement
 from ..plugins.streamer import StreamerProtocol
 from ..state import TurnStateContainer
 from ..utils import create_graph_client
@@ -114,6 +116,18 @@ so a reply to a card action or another invoke is sent without a quote.
 This API is in preview and may change in the future.
 Diagnostic: ExperimentalTeamsThreading
 """
+
+
+def _copy_outbound(activity: ActivityParams) -> ActivityParams:
+    """Copy a caller's outbound activity so the send path can fill it in without changing the original.
+
+    Sending sets the recipient, sender and conversation and can add a targeted message info entity,
+    so the copy gets its own ``entities`` list; the entities themselves are replaced, never edited.
+    """
+    copied = activity.model_copy()
+    if copied.entities is not None:
+        copied.entities = list(copied.entities)
+    return copied
 
 
 def _is_quotable_activity(activity: ActivityBase) -> bool:
@@ -215,6 +229,7 @@ class ActivityContext(Generic[T]):
         files_credential: Optional[GraphCredential] = None,
         files_bot_api_credential: Optional[BotApiCredential] = None,
         reply_mode: ReplyMode = "combined",
+        files_sharepoint_credential: Optional[SharePointCredential] = None,
     ):
         self.activity = activity
         self.app_id = app_id
@@ -236,11 +251,12 @@ class ActivityContext(Generic[T]):
         # order. Names rather than the registry itself: the registry imports this
         # module, so holding it here would be circular.
         self._oauth_connection_names: List[str] = list(oauth_connection_names or [])
-        self._stream: Optional[StreamerProtocol] = None
+        self._stream: Optional[ContextStreamer] = None
         self._plan: Optional[Plan] = None
         self._files: Optional[FilesAccessor] = None
         self._files_credential = files_credential
         self._files_bot_api_credential = files_bot_api_credential
+        self._files_sharepoint_credential = files_sharepoint_credential
 
         self._next_handler: Optional[Callable[[], Awaitable[None]]] = None
 
@@ -249,26 +265,44 @@ class ActivityContext(Generic[T]):
         self._app_graph: Optional["GraphServiceClient"] = None
 
     @property
-    def stream(self) -> StreamerProtocol:
+    def stream(self) -> ContextStreamerProtocol:
         """The stream for the current conversation.
 
-        The first message of the stream goes to the reply chain (thread) where ``send`` would place a response.
-        In a chat the stream starts in the thread when the inbound activity is in a thread, and at top level otherwise.
+        The default stream uses thread placement independently of the app's reply mode.
+        In a chat it starts a thread under an eligible top-level message, or stays in the existing thread.
         In a channel the stream starts in the reply chain of the inbound message.
         In a channel, when the service answers HTTP 404,
         the first message of the stream is created in the inbound conversation instead.
         Without `channel_data.reply_chain.id` the stream is not placed in a reply chain.
+        The SDK closes the default stream after the handler returns normally.
+        If that close fails, the app reports the error and the activity processor raises it.
+        The HTTP adapter converts that failure to HTTP 500.
+        Await ``ctx.stream.close()`` inside the handler to catch a rejected start.
+        Use ``create(placement="match_level")`` to create a stream that matches the inbound level instead.
+        Created streams are not automatically closed when the handler returns.
+        The default stream's methods, getters, and callbacks do not include created streams.
         """
+        return self._get_streamer()
+
+    def _get_streamer(self) -> ContextStreamer:
         if self._stream is None:
-            placement = self._get_inbound_reply_chain_placement()
-            self._stream = HttpStream(
-                self.api,
-                self.conversation_ref,
-                StreamOptions(StreamReplyChain(placement.chat_or_channel_id, placement.reply_chain_id))
-                if placement is not None
-                else None,
-            )
+
+            def create_stream(placement: StreamPlacement) -> StreamerProtocol:
+                resolved = self._get_inbound_reply_chain_placement(use_origin_as_root=placement == "thread")
+                return HttpStream(
+                    self.api,
+                    self.conversation_ref,
+                    StreamOptions(StreamReplyChain(resolved.chat_or_channel_id, resolved.reply_chain_id))
+                    if resolved is not None
+                    else None,
+                )
+
+            self._stream = ContextStreamer(create_stream("thread"), create_stream)
         return self._stream
+
+    def _on_stream_created(self, handler: Callable[[StreamerProtocol], None]) -> None:
+        """Subscribe the app to successful sends from each created stream."""
+        self._get_streamer()._on_stream_created(handler)  # pyright: ignore[reportPrivateUsage]
 
     @property
     def files(self) -> FilesAccessor:
@@ -279,12 +313,13 @@ class ActivityContext(Generic[T]):
         if self._files is None:
             # Reuse the API client's underlying connection pool rather than building a new one per download. The raw
             # `httpx2.AsyncClient` is used deliberately: the SDK wrapper injects the bot's `Authorization` header per
-            # request, and a download URL carries its own `tempauth` credential that a bearer token can displace.
+            # request, and a download URL must be sent only the token chosen for it, or none.
             self._files = FilesAccessor(
                 self.activity,
                 self.api.http.http,
                 self._files_credential,
                 self._files_bot_api_credential,
+                self._files_sharepoint_credential,
             )
         return self._files
 
@@ -292,13 +327,16 @@ class ActivityContext(Generic[T]):
     def plan(self) -> Plan:
         """Create or reference the existing Plan for the incoming activity.
 
-        In a chat thread, a standalone ``complete()`` is posted to the reply chain, as ``ctx.send`` does.
-        Typing updates, completions in a channel, and prompts outside a thread use the conversation.
+        In a chat, a standalone ``complete()`` is posted to the reply chain:
+        it stays in an existing thread, or starts one under a top-level message.
+        Typing updates and completions in a channel use the conversation. Plans aren't supported for targeted prompts.
+        To keep the completion at the top level, construct the Plan with the conversation ID and prompt ID
+        and no reply chain.
 
         Diagnostic: ExperimentalTeamsPlan
         """
         if self._plan is None:
-            placement = self._get_inbound_reply_chain_placement()
+            placement = self._get_inbound_reply_chain_placement(use_origin_as_root=True)
             self._plan = Plan(
                 conversation_id=self.conversation_ref.conversation.id,
                 reply_to_id=self.activity.id,
@@ -441,7 +479,7 @@ class ActivityContext(Generic[T]):
         elif isinstance(message, AdaptiveCard):
             activity = MessageActivityInput().add_card(message)
         else:
-            activity = message
+            activity = _copy_outbound(message)
 
         if self._should_outbound_be_auto_targeted(activity, conversation_ref):
             self._apply_targeted_recipient(activity)
@@ -696,7 +734,12 @@ class ActivityContext(Generic[T]):
 
         That is when the origin message id is a plain number equal to `channel_data.reply_chain.id`.
         For a reaction or a card action the origin message is the message the user acted on, not the inbound activity.
+        Never true for a targeted inbound message: the service rejects a reply chain rooted on a targeted message
+        (`400 Replies are not allowed for Targeted Messages`).
         """
+        if self.activity.recipient.is_targeted is True:
+            return False
+
         channel_data = self.activity.channel_data
         reply_chain_id = channel_data.reply_chain.id if channel_data and channel_data.reply_chain else None
         origin_id = self._get_origin_message_id()

@@ -26,9 +26,9 @@ def build_drive_item_content_url(sharing_url: str, base_url_root: str = "https:/
     own: a pre-versioned value produces `/v1.0/v1.0` and a bare host 404s in a way that reads like a
     missing item.
 
-    Raises `ValueError` when `base_url_root` is not https. The download URL is already required to be https and
-    carries no bearer; this request does carry one, so it gets at least the same check. Loopback over http stays
-    allowed so a mock Graph in local development still works.
+    Raises `ValueError` when `base_url_root` is not https. The download URL is already required to be https. This
+    request carries a Graph token, so it gets at least the same check. Loopback over http stays allowed so a mock
+    Graph in local development still works.
     """
     if not _is_safe_graph_root(base_url_root):
         raise ValueError(
