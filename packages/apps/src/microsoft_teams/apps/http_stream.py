@@ -131,6 +131,7 @@ class HttpStream(StreamerProtocol):
     def _start_next_cycle(self) -> None:
         self._cycle_id += 1
         self._throttle: Optional[tuple[float, HTTPStatusError]] = None
+        self._final_retry: Optional[tuple[tuple[object, ...], Exception]] = None
         self._lock = asyncio.Lock()
         self._pending = None
         self._final_send: Optional[asyncio.Task[Optional[SentActivity]]] = None
@@ -456,6 +457,26 @@ class HttpStream(StreamerProtocol):
             self._throttle = None
 
         failure: Optional[Exception] = None
+        final_key: Optional[tuple[object, ...]] = None
+        if (
+            isinstance(activity, MessageActivityInput)
+            and activity.id
+            and activity.channel_data is not None
+            and activity.channel_data.stream_type == "final"
+        ):
+            # streaminfo is re-appended on each close, so it is not part of the payload identity.
+            final_key = (
+                cycle,
+                activity.id,
+                activity.text,
+                tuple(activity.attachments or []),
+                activity.suggested_actions,
+                tuple(entity for entity in (activity.entities or []) if entity.type != "streaminfo"),
+            )
+            if self._final_retry is not None and self._final_retry[0] == final_key:
+                failure = self._final_retry[1]
+            else:
+                self._final_retry = None
 
         async def attempt() -> SentActivity:
             nonlocal failure
@@ -480,6 +501,12 @@ class HttpStream(StreamerProtocol):
                     # Teams may have applied the final before the previous attempt failed.
                     return SentActivity(id=activity.id, activity_params=activity)
                 failure = error
+                if (
+                    final_key is not None
+                    and not isinstance(error, (TerminalStreamError, PlanConflictStreamError))
+                    and not (isinstance(error, HTTPStatusError) and error.response.status_code == 400)
+                ):
+                    self._final_retry = (final_key, error)
                 if cycle != self._cycle_id or (
                     isinstance(error, HTTPStatusError) and error.response.status_code == 400
                 ):
@@ -496,7 +523,7 @@ class HttpStream(StreamerProtocol):
         except HTTPStatusError as error:
             # A new flush or final send must respect the same server minimum
             # even when the retry helper has exhausted this send's budget.
-            if cycle == self._cycle_id and error.response.status_code == 429:
+            if cycle == self._cycle_id and not isinstance(error, PlanConflictStreamError):
                 delay = retry_after_seconds(error)
                 if delay > 0:
                     self._throttle = (loop.time() + delay, error)

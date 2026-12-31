@@ -1086,6 +1086,83 @@ class TestHttpStream:
                     delay.assert_not_awaited()
                     assert len(requests) == 2
 
+    @pytest.mark.parametrize("change", [None, "payload", "cycle"])
+    async def test_completed_final_retry_survives_close_after_retry_after(self, http_stream, mock_api_client, change):
+        http_stream.emit("Answer")
+        await http_stream._pending
+        original = mock_api_client.conversations.create_activity
+        throttle = _http_error(429)
+        throttle.response.headers["Retry-After"] = "60"
+        completed = HTTPStatusError(
+            "Forbidden",
+            request=Request("POST", "https://example.com"),
+            response=Response(
+                403,
+                json={"error": {"message": "Content stream is not allowed on an already completed streamed message"}},
+            ),
+        )
+        finals = []
+
+        async def send(conversation_id, activity):
+            if getattr(activity.channel_data, "stream_type", None) == "final":
+                finals.append(activity.text)
+                if len(finals) == 1:
+                    raise throttle
+                raise completed
+            return await original(conversation_id, activity)
+
+        mock_api_client.conversations.create_activity = AsyncMock(side_effect=send)
+        with pytest.raises(HTTPStatusError) as caught:
+            await http_stream.close()
+        assert caught.value is throttle
+        assert http_stream._final_send is None
+
+        if change == "payload":
+            http_stream._throttle = None
+            http_stream.emit(" more")
+            await http_stream._pending
+        elif change == "cycle":
+            http_stream._reset_stream_for_next_stream()
+            http_stream.emit("Answer")
+            await http_stream._pending
+        else:
+            # The later close is allowed to send once Retry-After is no longer blocking.
+            http_stream._throttle = None
+
+        if change is None:
+            result = await http_stream.close()
+            assert result is not None
+            assert result.activity_params.text == "Answer"
+            assert finals == ["Answer", "Answer"]
+        else:
+            with pytest.raises(TerminalStreamError):
+                await http_stream.close()
+            assert finals[-1] == ("Answer more" if change == "payload" else "Answer")
+
+    async def test_initial_completed_final_still_raises(self, http_stream, mock_api_client):
+        http_stream.emit("Answer")
+        await http_stream._pending
+        original = mock_api_client.conversations.create_activity
+        completed = HTTPStatusError(
+            "Forbidden",
+            request=Request("POST", "https://example.com"),
+            response=Response(
+                403,
+                json={"error": {"message": "Content stream is not allowed on an already completed streamed message"}},
+            ),
+        )
+
+        async def send(conversation_id, activity):
+            if getattr(activity.channel_data, "stream_type", None) == "final":
+                raise completed
+            return await original(conversation_id, activity)
+
+        mock_api_client.conversations.create_activity = AsyncMock(side_effect=send)
+        with pytest.raises(TerminalStreamError):
+            await http_stream.close()
+        with pytest.raises(TerminalStreamError):
+            await http_stream.close()
+
     @pytest.mark.parametrize("final", [False, True])
     async def test_retry_after_exceeding_stream_budget(self, http_stream, mock_api_client, final):
         http_stream.emit("Answer")
@@ -1213,6 +1290,61 @@ class TestHttpStream:
         final = await http_stream.close()
         assert final is not None
         assert final.activity_params.text == "First second third"
+
+    @pytest.mark.parametrize("queued", [False, True])
+    async def test_retry_after_on_503_blocks_followup_until_delay(self, http_stream, mock_api_client, queued):
+        http_stream.emit("First")
+        await http_stream._pending
+        original = mock_api_client.conversations.create_activity
+        error = _http_error(503)
+        error.response.headers["Retry-After"] = "60"
+
+        async def send(conversation_id, activity):
+            if create.await_count == 1:
+                if queued:
+                    http_stream.emit(" queued")
+                raise error
+            return await original(conversation_id, activity)
+
+        create = AsyncMock(side_effect=send)
+        mock_api_client.conversations.create_activity = create
+        http_stream.emit(" second")
+        with pytest.raises(HTTPStatusError):
+            await http_stream._pending
+        try:
+            assert http_stream._throttle is not None
+            assert http_stream._throttle[1] is error
+            with pytest.raises(HTTPStatusError) as caught:
+                await asyncio.wait_for(http_stream.close(), timeout=2)
+            assert caught.value is error
+            create.assert_awaited_once()
+            if queued:
+                assert http_stream._timeout.when() > asyncio.get_running_loop().time() + 55
+        finally:
+            if http_stream._timeout:
+                http_stream._timeout.cancel()
+
+    async def test_plan_conflict_does_not_preserve_retry_after(self, http_stream, mock_api_client):
+        http_stream.emit("Answer")
+        await http_stream._pending
+        original = mock_api_client.conversations.create_activity
+        error = HTTPStatusError(
+            "Conflict",
+            request=Request("POST", "https://example.com"),
+            response=Response(409, json={"error": {"code": "PlanConflict"}}, headers={"Retry-After": "60"}),
+        )
+
+        async def send(conversation_id, activity):
+            if getattr(activity.channel_data, "stream_type", None) == "final":
+                raise error
+            return await original(conversation_id, activity)
+
+        create = AsyncMock(side_effect=send)
+        mock_api_client.conversations.create_activity = create
+        with pytest.raises(PlanConflictStreamError):
+            await http_stream.close()
+        assert http_stream._throttle is None
+        create.assert_awaited()
 
     async def test_cancelled_waiter_logs_failed_final(self, http_stream, mock_api_client, caplog):
         http_stream.emit("Answer")
