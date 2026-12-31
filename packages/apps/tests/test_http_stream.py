@@ -1139,6 +1139,54 @@ class TestHttpStream:
                 await http_stream.close()
             assert finals[-1] == ("Answer more" if change == "payload" else "Answer")
 
+    @pytest.mark.parametrize("change", ["text_format", "attachment_layout", "reply_to_id", "card"])
+    async def test_changed_final_payload_does_not_reuse_retry_history(self, http_stream, mock_api_client, change):
+        card = AdaptiveCard(body=[TextBlock(text="Original card")])
+        http_stream.emit(MessageActivityInput(text="Answer").add_card(card))
+        await http_stream._pending
+        original = mock_api_client.conversations.create_activity
+        throttle = _http_error(429)
+        throttle.response.headers["Retry-After"] = "60"
+        completed = HTTPStatusError(
+            "Forbidden",
+            request=Request("POST", "https://example.com"),
+            response=Response(
+                403,
+                json={"error": {"message": "Content stream is not allowed on an already completed streamed message"}},
+            ),
+        )
+        finals = 0
+
+        async def send(conversation_id, activity):
+            nonlocal finals
+            if getattr(activity.channel_data, "stream_type", None) == "final":
+                finals += 1
+                if finals == 1:
+                    raise throttle
+                raise completed
+            return await original(conversation_id, activity)
+
+        mock_api_client.conversations.create_activity = AsyncMock(side_effect=send)
+        with pytest.raises(HTTPStatusError) as caught:
+            await http_stream.close()
+        assert caught.value is throttle
+        http_stream._throttle = None
+
+        final_activity = http_stream._final_activity
+        assert final_activity is not None
+        if change == "text_format":
+            final_activity.text_format = "plain"
+        elif change == "attachment_layout":
+            final_activity.attachment_layout = "carousel"
+        elif change == "reply_to_id":
+            final_activity.reply_to_id = "other-activity"
+        else:
+            card.body[0].text = "Mutated card"
+
+        with pytest.raises(TerminalStreamError):
+            await http_stream.close()
+        assert finals == 2
+
     async def test_initial_completed_final_still_raises(self, http_stream, mock_api_client):
         http_stream.emit("Answer")
         await http_stream._pending
