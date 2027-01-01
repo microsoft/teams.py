@@ -405,6 +405,8 @@ class HttpStream(StreamerProtocol):
             activity = self._final_activity or MessageActivityInput()
             activity.with_text(self._text).with_channel_data(self._channel_data)
             activity.id = self._id
+            # A previous close may have added stream metadata before the send failed.
+            activity.entities = [entity for entity in activity.entities or [] if entity.type != "streaminfo"]
             activity.add_stream_final()
             try:
                 res = await self._send_with_retry(activity, cycle=cycle)
@@ -441,7 +443,7 @@ class HttpStream(StreamerProtocol):
         snapshot.conversation = self._ref.conversation
         if snapshot.reply_to_id is None:
             snapshot.reply_to_id = self._ref.activity_id
-        # streaminfo is re-appended on each close, so it is not part of the payload identity.
+        # streaminfo is regenerated on each close, so it is not part of the payload identity.
         snapshot.entities = [entity for entity in (snapshot.entities or []) if entity.type != "streaminfo"]
         return snapshot.model_dump(mode="json")
 

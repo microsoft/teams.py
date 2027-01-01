@@ -1102,10 +1102,12 @@ class TestHttpStream:
             ),
         )
         finals = []
+        stream_info_counts = []
 
         async def send(conversation_id, activity):
             if getattr(activity.channel_data, "stream_type", None) == "final":
                 finals.append(activity.text)
+                stream_info_counts.append(sum(e.type == "streaminfo" for e in activity.entities or []))
                 if len(finals) == 1:
                     raise throttle
                 raise completed
@@ -1134,6 +1136,7 @@ class TestHttpStream:
             assert result is not None
             assert result.activity_params.text == "Answer"
             assert finals == ["Answer", "Answer"]
+            assert stream_info_counts == [1, 1]
         else:
             with pytest.raises(TerminalStreamError):
                 await http_stream.close()
