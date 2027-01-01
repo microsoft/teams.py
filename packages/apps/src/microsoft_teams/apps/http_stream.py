@@ -402,7 +402,8 @@ class HttpStream(StreamerProtocol):
         if self._timed_out:
             res = await self._send_final(cycle=cycle)
         else:
-            activity = self._final_activity or MessageActivityInput()
+            # Keep all attempts of this close independent of caller edits during backoff.
+            activity = self._final_activity.model_copy(deep=True) if self._final_activity else MessageActivityInput()
             activity.with_text(self._text).with_channel_data(self._channel_data)
             activity.id = self._id
             # A previous close may have added stream metadata before the send failed.

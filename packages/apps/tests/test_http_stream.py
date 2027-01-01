@@ -1190,6 +1190,41 @@ class TestHttpStream:
             await http_stream.close()
         assert finals == 2
 
+    async def test_final_retry_keeps_card_sent_before_backoff(self, http_stream, mock_api_client):
+        card = AdaptiveCard(body=[TextBlock(text="Original card")])
+        http_stream.emit(MessageActivityInput(text="Answer").add_card(card))
+        await http_stream._pending
+        throttle = _http_error(429)
+        throttle.response.headers["Retry-After"] = "1"
+        completed = HTTPStatusError(
+            "Forbidden",
+            request=Request("POST", "https://example.com"),
+            response=Response(
+                403,
+                json={"error": {"message": "Content stream is not allowed on an already completed streamed message"}},
+            ),
+        )
+        attempts = []
+
+        async def send(conversation_id, activity):
+            attempts.append(activity.model_dump(mode="json"))
+            if len(attempts) == 1:
+                raise throttle
+            raise completed
+
+        async def edit_card(delay):
+            card.body[0].text = "Changed during backoff"
+
+        mock_api_client.conversations.create_activity = AsyncMock(side_effect=send)
+        with patch("microsoft_teams.apps.utils.retry.asyncio.sleep", side_effect=edit_card):
+            result = await http_stream.close()
+
+        assert card.body[0].text == "Changed during backoff"
+        assert len(attempts) == 2
+        assert attempts[0] == attempts[1]
+        assert result is not None
+        assert result.activity_params.model_dump(mode="json") == attempts[0]
+
     async def test_initial_completed_final_still_raises(self, http_stream, mock_api_client):
         http_stream.emit("Answer")
         await http_stream._pending
